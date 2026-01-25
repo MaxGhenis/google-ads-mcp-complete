@@ -1,8 +1,6 @@
 """FastMCP-based server for Google Ads API - wraps existing tools."""
 
 import os
-import json
-import asyncio
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
@@ -87,7 +85,7 @@ def _get_tools():
 # =============================================================================
 
 @mcp.tool()
-def add_keywords(
+async def add_keywords(
     customer_id: str,
     ad_group_id: str,
     keywords: List[Dict[str, Any]],
@@ -110,11 +108,11 @@ def add_keywords(
         )
     """
     tools = _get_tools()
-    return asyncio.run(tools["keywords"].add_keywords(customer_id, ad_group_id, keywords))
+    return await tools["keywords"].add_keywords(customer_id, ad_group_id, keywords)
 
 
 @mcp.tool()
-def add_negative_keywords(
+async def add_negative_keywords(
     customer_id: str,
     keywords: List[str],
     campaign_id: Optional[str] = None,
@@ -131,13 +129,13 @@ def add_negative_keywords(
     Note: Provide either campaign_id OR ad_group_id, not both.
     """
     tools = _get_tools()
-    return asyncio.run(tools["keywords"].add_negative_keywords(
+    return await tools["keywords"].add_negative_keywords(
         customer_id, keywords, campaign_id, ad_group_id
-    ))
+    )
 
 
 @mcp.tool()
-def list_keywords(
+async def list_keywords(
     customer_id: str,
     ad_group_id: Optional[str] = None,
     campaign_id: Optional[str] = None,
@@ -150,11 +148,11 @@ def list_keywords(
         campaign_id: Filter by campaign (optional)
     """
     tools = _get_tools()
-    return asyncio.run(tools["keywords"].list_keywords(customer_id, ad_group_id, campaign_id))
+    return await tools["keywords"].list_keywords(customer_id, ad_group_id, campaign_id)
 
 
 @mcp.tool()
-def get_keyword_performance(
+async def get_keyword_performance(
     customer_id: str,
     ad_group_id: Optional[str] = None,
     date_range: str = "LAST_30_DAYS",
@@ -167,9 +165,9 @@ def get_keyword_performance(
         date_range: LAST_7_DAYS, LAST_30_DAYS, LAST_90_DAYS, etc.
     """
     tools = _get_tools()
-    return asyncio.run(tools["keywords"].get_keyword_performance(
+    return await tools["keywords"].get_keyword_performance(
         customer_id, ad_group_id, date_range
-    ))
+    )
 
 
 # =============================================================================
@@ -177,37 +175,37 @@ def get_keyword_performance(
 # =============================================================================
 
 @mcp.tool()
-def list_campaigns(customer_id: str) -> Dict[str, Any]:
+async def list_campaigns(customer_id: str) -> Dict[str, Any]:
     """List all campaigns for an account."""
     tools = _get_tools()
-    return asyncio.run(tools["campaigns"].list_campaigns(customer_id))
+    return await tools["campaigns"].list_campaigns(customer_id)
 
 
 @mcp.tool()
-def get_campaign_performance(
+async def get_campaign_performance(
     customer_id: str,
     campaign_id: Optional[str] = None,
     date_range: str = "LAST_30_DAYS",
 ) -> Dict[str, Any]:
     """Get campaign performance metrics."""
     tools = _get_tools()
-    return asyncio.run(tools["campaigns"].get_campaign_performance(
+    return await tools["campaigns"].get_campaign_performance(
         customer_id, campaign_id, date_range
-    ))
+    )
 
 
 @mcp.tool()
-def pause_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
+async def pause_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
     """Pause a campaign."""
     tools = _get_tools()
-    return asyncio.run(tools["campaigns"].pause_campaign(customer_id, campaign_id))
+    return await tools["campaigns"].pause_campaign(customer_id, campaign_id)
 
 
 @mcp.tool()
-def enable_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
+async def enable_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
     """Enable/resume a paused campaign."""
     tools = _get_tools()
-    return asyncio.run(tools["campaigns"].enable_campaign(customer_id, campaign_id))
+    return await tools["campaigns"].enable_campaign(customer_id, campaign_id)
 
 
 # =============================================================================
@@ -215,17 +213,17 @@ def enable_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
 # =============================================================================
 
 @mcp.tool()
-def list_ad_groups(
+async def list_ad_groups(
     customer_id: str,
     campaign_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """List ad groups, optionally filtered by campaign."""
     tools = _get_tools()
-    return asyncio.run(tools["ad_groups"].list_ad_groups(customer_id, campaign_id))
+    return await tools["ad_groups"].list_ad_groups(customer_id, campaign_id)
 
 
 @mcp.tool()
-def create_ad_group(
+async def create_ad_group(
     customer_id: str,
     campaign_id: str,
     name: str,
@@ -240,23 +238,23 @@ def create_ad_group(
         cpc_bid_micros: Default CPC bid in micros (1000000 = $1.00)
     """
     tools = _get_tools()
-    return asyncio.run(tools["ad_groups"].create_ad_group(
+    return await tools["ad_groups"].create_ad_group(
         customer_id, campaign_id, name, cpc_bid_micros
-    ))
+    )
 
 
 @mcp.tool()
-def pause_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
+async def pause_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
     """Pause an ad group."""
     tools = _get_tools()
-    return asyncio.run(tools["ad_groups"].pause_ad_group(customer_id, ad_group_id))
+    return await tools["ad_groups"].pause_ad_group(customer_id, ad_group_id)
 
 
 @mcp.tool()
-def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
+async def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
     """Enable an ad group."""
     tools = _get_tools()
-    return asyncio.run(tools["ad_groups"].enable_ad_group(customer_id, ad_group_id))
+    return await tools["ad_groups"].enable_ad_group(customer_id, ad_group_id)
 
 
 # =============================================================================
@@ -264,7 +262,7 @@ def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
 # =============================================================================
 
 @mcp.tool()
-def execute_gaql(
+async def execute_gaql(
     customer_id: str,
     query: str,
 ) -> Dict[str, Any]:
@@ -278,17 +276,17 @@ def execute_gaql(
     - Geography: SELECT geographic_view.country_criterion_id, metrics.cost_micros FROM geographic_view
     """
     tools = _get_tools()
-    return asyncio.run(tools["reporting"].execute_query(customer_id, query))
+    return await tools["reporting"].execute_query(customer_id, query)
 
 
 @mcp.tool()
-def get_account_overview(
+async def get_account_overview(
     customer_id: str,
     date_range: str = "LAST_30_DAYS",
 ) -> Dict[str, Any]:
     """Get high-level account performance overview."""
     tools = _get_tools()
-    return asyncio.run(tools["reporting"].get_account_overview(customer_id, date_range))
+    return await tools["reporting"].get_account_overview(customer_id, date_range)
 
 
 def main():
