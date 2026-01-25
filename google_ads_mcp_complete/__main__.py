@@ -36,7 +36,8 @@ logging.basicConfig(
 )
 
 
-if __name__ == "__main__":
+def run():
+    """Entry point for the CLI command."""
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
@@ -45,3 +46,7 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"\nServer error: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    run()
