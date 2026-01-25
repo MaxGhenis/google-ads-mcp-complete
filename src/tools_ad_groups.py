@@ -25,7 +25,8 @@ class AdGroupTools:
         campaign_id: str,
         name: str,
         cpc_bid_micros: int = 2000000,  # Default $2 CPC
-        ad_group_type: str = "SEARCH_STANDARD"
+        ad_group_type: str = "SEARCH_STANDARD",
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Create a new ad group in the specified campaign."""
         try:
@@ -60,8 +61,23 @@ class AdGroupTools:
             response = ad_group_service.mutate_ad_groups(
                 customer_id=customer_id,
                 operations=[ad_group_operation],
+                validate_only=dry_run,
             )
-            
+
+            # Handle dry run response
+            if dry_run:
+                return {
+                    "success": True,
+                    "dry_run": True,
+                    "message": f"Dry run: Ad group '{name}' would be created successfully. No changes were made.",
+                    "validated_settings": {
+                        "name": name,
+                        "campaign_id": campaign_id,
+                        "cpc_bid": micros_to_currency(cpc_bid_micros),
+                        "type": ad_group_type.upper(),
+                    }
+                }
+
             # Extract ad group ID from the response
             ad_group_resource_name = response.results[0].resource_name
             ad_group_id = ad_group_resource_name.split("/")[-1]

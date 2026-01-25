@@ -31,6 +31,7 @@ class CampaignTools:
         end_date: Optional[str] = None,
         target_locations: Optional[List[str]] = None,
         target_languages: Optional[List[str]] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Create a new campaign with budget and settings."""
         try:
@@ -51,6 +52,7 @@ class CampaignTools:
             budget_response = budget_service.mutate_campaign_budgets(
                 customer_id=customer_id,
                 operations=[budget_operation],
+                validate_only=dry_run,
             )
             
             budget_resource_name = budget_response.results[0].resource_name
@@ -111,8 +113,23 @@ class CampaignTools:
             campaign_response = campaign_service.mutate_campaigns(
                 customer_id=customer_id,
                 operations=[campaign_operation],
+                validate_only=dry_run,
             )
-            
+
+            # Handle dry run response
+            if dry_run:
+                return {
+                    "success": True,
+                    "dry_run": True,
+                    "message": f"Dry run: Campaign '{name}' would be created successfully. No changes were made.",
+                    "validated_settings": {
+                        "name": name,
+                        "budget_amount": budget_amount,
+                        "campaign_type": campaign_type,
+                        "bidding_strategy": bidding_strategy,
+                    }
+                }
+
             campaign_resource_name = campaign_response.results[0].resource_name
             campaign_id = campaign_resource_name.split("/")[-1]
             

@@ -22,7 +22,8 @@ class KeywordTools:
         self,
         customer_id: str,
         ad_group_id: str,
-        keywords: List[Dict[str, Any]]
+        keywords: List[Dict[str, Any]],
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Add keywords to an ad group.
         
@@ -75,8 +76,22 @@ class KeywordTools:
             response = ad_group_criterion_service.mutate_ad_group_criteria(
                 customer_id=customer_id,
                 operations=operations,
+                validate_only=dry_run,
             )
-            
+
+            # Handle dry run response
+            if dry_run:
+                return {
+                    "success": True,
+                    "dry_run": True,
+                    "message": f"Dry run: {len(keywords)} keywords would be added successfully. No changes were made.",
+                    "validated_keywords": [
+                        {"text": kw["text"], "match_type": kw.get("match_type", "BROAD")}
+                        for kw in keywords
+                    ],
+                    "ad_group_id": ad_group_id,
+                }
+
             # Extract results
             added_keywords = []
             for i, result in enumerate(response.results):

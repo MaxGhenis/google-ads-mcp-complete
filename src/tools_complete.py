@@ -125,7 +125,7 @@ class GoogleAdsTools:
         """Register campaign management tools."""
         return {
             "create_campaign": {
-                "description": "Create a new campaign with budget and settings",
+                "description": "Create a new campaign with budget and settings. Use dry_run=True to validate without creating.",
                 "handler": self.campaign_tools.create_campaign,
                 "parameters": {
                     "customer_id": {"type": "string", "required": True},
@@ -137,6 +137,7 @@ class GoogleAdsTools:
                     "end_date": {"type": "string"},
                     "target_locations": {"type": "array"},
                     "target_languages": {"type": "array"},
+                    "dry_run": {"type": "boolean", "default": False, "description": "Validate without executing"},
                 },
             },
             "update_campaign": {
@@ -227,13 +228,14 @@ class GoogleAdsTools:
         """Register ad group management tools."""
         return {
             "create_ad_group": {
-                "description": "Create a new ad group in a campaign",
+                "description": "Create a new ad group in a campaign. Use dry_run=True to validate without creating.",
                 "handler": self.ad_group_tools.create_ad_group,
                 "parameters": {
                     "customer_id": {"type": "string", "required": True},
                     "campaign_id": {"type": "string", "required": True},
                     "name": {"type": "string", "required": True},
                     "cpc_bid_micros": {"type": "number"},
+                    "dry_run": {"type": "boolean", "default": False, "description": "Validate without executing"},
                 },
             },
             "update_ad_group": {
@@ -459,12 +461,13 @@ class GoogleAdsTools:
         """Register keyword management tools."""
         return {
             "add_keywords": {
-                "description": "Add keywords to an ad group",
+                "description": "Add keywords to an ad group. Use dry_run=True to validate without adding.",
                 "handler": self.keyword_tools.add_keywords,
                 "parameters": {
                     "customer_id": {"type": "string", "required": True},
                     "ad_group_id": {"type": "string", "required": True},
                     "keywords": {"type": "array", "required": True},
+                    "dry_run": {"type": "boolean", "default": False, "description": "Validate without executing"},
                 },
             },
             "add_negative_keywords": {

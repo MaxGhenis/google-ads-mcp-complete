@@ -302,11 +302,11 @@ def parse_resource_name(resource_name: str) -> dict:
 
 def batch_list(items: list, batch_size: int = 1000) -> list:
     """Split a list into batches.
-    
+
     Args:
         items: List to batch
         batch_size: Maximum size of each batch
-        
+
     Returns:
         List of batches
     """
@@ -314,3 +314,21 @@ def batch_list(items: list, batch_size: int = 1000) -> list:
     for i in range(0, len(items), batch_size):
         batches.append(items[i:i + batch_size])
     return batches
+
+
+def make_dry_run_response(operation_name: str, validated_settings: dict) -> dict:
+    """Create a standardized dry run response.
+
+    Args:
+        operation_name: Name of the operation (e.g., "Campaign 'Test Campaign'")
+        validated_settings: Dictionary of settings that were validated
+
+    Returns:
+        Standardized dry run response dictionary
+    """
+    return {
+        "success": True,
+        "dry_run": True,
+        "message": f"Dry run: {operation_name} would be created successfully. No changes were made.",
+        "validated_settings": validated_settings,
+    }
