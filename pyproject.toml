@@ -35,6 +35,7 @@ dependencies = [
 
 [project.scripts]
 google-ads-mcp-complete = "google_ads_mcp_complete.__main__:run"
+google-ads-mcp-fastmcp = "google_ads_mcp_complete.fastmcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/grantweston/google-ads-mcp-complete"

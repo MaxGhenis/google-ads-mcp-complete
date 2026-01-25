@@ -1,0 +1,300 @@
+"""FastMCP-based server for Google Ads API - wraps existing tools."""
+
+import os
+import json
+import asyncio
+from typing import Any, Dict, List, Optional
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+from .auth import GoogleAdsAuthManager
+from .error_handler import ErrorHandler
+from .tools_keywords import KeywordTools
+from .tools_campaigns import CampaignTools
+from .tools_ad_groups import AdGroupTools
+from .tools_ads import AdTools
+from .tools_reporting import ReportingTools
+
+# Initialize FastMCP server
+mcp = FastMCP(
+    "google-ads-complete",
+    instructions="""Google Ads MCP Server with COMPLETE read AND write capabilities.
+
+This server provides comprehensive tools to manage Google Ads accounts:
+- Campaign management (create, pause, enable, delete)
+- Ad group management
+- Keyword management (add, remove, update bids)
+- Ad creation (responsive search ads)
+- Reporting and analytics
+- Geographic targeting
+
+IMPORTANT:
+- customer_id: Use 9682183278 for PolicyEngine
+- login_customer_id: Use 8928125449 (MCC account)
+- Budget amounts are in MICROS (1,000,000 = $1.00)
+""",
+)
+
+# Global instances
+_auth_manager = None
+_error_handler = None
+_keyword_tools = None
+_campaign_tools = None
+_ad_group_tools = None
+_ad_tools = None
+_reporting_tools = None
+
+
+def _get_tools():
+    """Initialize tools lazily."""
+    global _auth_manager, _error_handler, _keyword_tools, _campaign_tools
+    global _ad_group_tools, _ad_tools, _reporting_tools
+
+    if _auth_manager is None:
+        config_path = os.environ.get("GOOGLE_ADS_CONFIG_PATH")
+        if config_path:
+            config_path = Path(config_path)
+        else:
+            # Check standard locations
+            for path in [
+                Path.home() / ".config" / "google-ads-mcp" / "config.json",
+                Path.home() / ".google-ads-mcp.json",
+            ]:
+                if path.exists():
+                    config_path = path
+                    break
+
+        _auth_manager = GoogleAdsAuthManager(config_path)
+        _error_handler = ErrorHandler()
+        _keyword_tools = KeywordTools(_auth_manager, _error_handler)
+        _campaign_tools = CampaignTools(_auth_manager, _error_handler)
+        _ad_group_tools = AdGroupTools(_auth_manager, _error_handler)
+        _ad_tools = AdTools(_auth_manager, _error_handler)
+        _reporting_tools = ReportingTools(_auth_manager, _error_handler)
+
+    return {
+        "keywords": _keyword_tools,
+        "campaigns": _campaign_tools,
+        "ad_groups": _ad_group_tools,
+        "ads": _ad_tools,
+        "reporting": _reporting_tools,
+    }
+
+
+# =============================================================================
+# KEYWORD TOOLS
+# =============================================================================
+
+@mcp.tool()
+def add_keywords(
+    customer_id: str,
+    ad_group_id: str,
+    keywords: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Add keywords to an ad group.
+
+    Args:
+        customer_id: Google Ads customer ID (e.g., "9682183278")
+        ad_group_id: Target ad group ID
+        keywords: List of keyword dicts with "text" and optional "match_type" (BROAD/PHRASE/EXACT)
+
+    Example:
+        add_keywords(
+            customer_id="9682183278",
+            ad_group_id="197796293248",
+            keywords=[
+                {"text": "uk tax calculator", "match_type": "BROAD"},
+                {"text": "benefits calculator uk", "match_type": "BROAD"}
+            ]
+        )
+    """
+    tools = _get_tools()
+    return asyncio.run(tools["keywords"].add_keywords(customer_id, ad_group_id, keywords))
+
+
+@mcp.tool()
+def add_negative_keywords(
+    customer_id: str,
+    keywords: List[str],
+    campaign_id: Optional[str] = None,
+    ad_group_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Add negative keywords at campaign or ad group level.
+
+    Args:
+        customer_id: Google Ads customer ID
+        keywords: List of keyword strings to add as negatives
+        campaign_id: Campaign ID (for campaign-level negatives)
+        ad_group_id: Ad group ID (for ad group-level negatives)
+
+    Note: Provide either campaign_id OR ad_group_id, not both.
+    """
+    tools = _get_tools()
+    return asyncio.run(tools["keywords"].add_negative_keywords(
+        customer_id, keywords, campaign_id, ad_group_id
+    ))
+
+
+@mcp.tool()
+def list_keywords(
+    customer_id: str,
+    ad_group_id: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List keywords with performance data.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Filter by ad group (optional)
+        campaign_id: Filter by campaign (optional)
+    """
+    tools = _get_tools()
+    return asyncio.run(tools["keywords"].list_keywords(customer_id, ad_group_id, campaign_id))
+
+
+@mcp.tool()
+def get_keyword_performance(
+    customer_id: str,
+    ad_group_id: Optional[str] = None,
+    date_range: str = "LAST_30_DAYS",
+) -> Dict[str, Any]:
+    """Get keyword performance with quality scores.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Filter by ad group (optional)
+        date_range: LAST_7_DAYS, LAST_30_DAYS, LAST_90_DAYS, etc.
+    """
+    tools = _get_tools()
+    return asyncio.run(tools["keywords"].get_keyword_performance(
+        customer_id, ad_group_id, date_range
+    ))
+
+
+# =============================================================================
+# CAMPAIGN TOOLS
+# =============================================================================
+
+@mcp.tool()
+def list_campaigns(customer_id: str) -> Dict[str, Any]:
+    """List all campaigns for an account."""
+    tools = _get_tools()
+    return asyncio.run(tools["campaigns"].list_campaigns(customer_id))
+
+
+@mcp.tool()
+def get_campaign_performance(
+    customer_id: str,
+    campaign_id: Optional[str] = None,
+    date_range: str = "LAST_30_DAYS",
+) -> Dict[str, Any]:
+    """Get campaign performance metrics."""
+    tools = _get_tools()
+    return asyncio.run(tools["campaigns"].get_campaign_performance(
+        customer_id, campaign_id, date_range
+    ))
+
+
+@mcp.tool()
+def pause_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
+    """Pause a campaign."""
+    tools = _get_tools()
+    return asyncio.run(tools["campaigns"].pause_campaign(customer_id, campaign_id))
+
+
+@mcp.tool()
+def enable_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
+    """Enable/resume a paused campaign."""
+    tools = _get_tools()
+    return asyncio.run(tools["campaigns"].enable_campaign(customer_id, campaign_id))
+
+
+# =============================================================================
+# AD GROUP TOOLS
+# =============================================================================
+
+@mcp.tool()
+def list_ad_groups(
+    customer_id: str,
+    campaign_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List ad groups, optionally filtered by campaign."""
+    tools = _get_tools()
+    return asyncio.run(tools["ad_groups"].list_ad_groups(customer_id, campaign_id))
+
+
+@mcp.tool()
+def create_ad_group(
+    customer_id: str,
+    campaign_id: str,
+    name: str,
+    cpc_bid_micros: int = 1000000,
+) -> Dict[str, Any]:
+    """Create a new ad group.
+
+    Args:
+        customer_id: Google Ads customer ID
+        campaign_id: Parent campaign ID
+        name: Ad group name
+        cpc_bid_micros: Default CPC bid in micros (1000000 = $1.00)
+    """
+    tools = _get_tools()
+    return asyncio.run(tools["ad_groups"].create_ad_group(
+        customer_id, campaign_id, name, cpc_bid_micros
+    ))
+
+
+@mcp.tool()
+def pause_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
+    """Pause an ad group."""
+    tools = _get_tools()
+    return asyncio.run(tools["ad_groups"].pause_ad_group(customer_id, ad_group_id))
+
+
+@mcp.tool()
+def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
+    """Enable an ad group."""
+    tools = _get_tools()
+    return asyncio.run(tools["ad_groups"].enable_ad_group(customer_id, ad_group_id))
+
+
+# =============================================================================
+# REPORTING TOOLS
+# =============================================================================
+
+@mcp.tool()
+def execute_gaql(
+    customer_id: str,
+    query: str,
+) -> Dict[str, Any]:
+    """Execute a Google Ads Query Language (GAQL) query.
+
+    Use for any custom reporting or data retrieval.
+
+    Example queries:
+    - Campaigns: SELECT campaign.id, campaign.name, campaign.status FROM campaign
+    - Keywords: SELECT ad_group_criterion.keyword.text, metrics.clicks FROM keyword_view
+    - Geography: SELECT geographic_view.country_criterion_id, metrics.cost_micros FROM geographic_view
+    """
+    tools = _get_tools()
+    return asyncio.run(tools["reporting"].execute_query(customer_id, query))
+
+
+@mcp.tool()
+def get_account_overview(
+    customer_id: str,
+    date_range: str = "LAST_30_DAYS",
+) -> Dict[str, Any]:
+    """Get high-level account performance overview."""
+    tools = _get_tools()
+    return asyncio.run(tools["reporting"].get_account_overview(customer_id, date_range))
+
+
+def main():
+    """Run the FastMCP server."""
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
