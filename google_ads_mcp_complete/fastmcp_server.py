@@ -293,7 +293,7 @@ def get_account_overview(
 
 def main():
     """Run the FastMCP server."""
-    mcp.run()
+    mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":
