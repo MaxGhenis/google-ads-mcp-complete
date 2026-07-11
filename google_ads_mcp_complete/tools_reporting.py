@@ -6,6 +6,7 @@ import structlog
 
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
+from google.protobuf.json_format import MessageToDict
 
 from .utils import micros_to_currency, format_date_range
 
@@ -282,90 +283,46 @@ class ReportingTools:
         try:
             client = self.auth_manager.get_client(customer_id)
             googleads_service = client.get_service("GoogleAdsService")
-            
+
             # Clean up the query
             query = query.strip()
             if query.endswith(";"):
                 query = query[:-1]
-                
+
             # Use search_stream for large result sets
             stream = googleads_service.search_stream(
                 customer_id=customer_id,
                 query=query,
             )
-            
+
             rows = []
-            fields = set()
-            
+            field_paths = []
+
             for batch in stream:
+                if not field_paths:
+                    field_paths = list(batch.field_mask.paths)
                 for row in batch.results:
-                    row_data = {}
-                    
-                    # Extract fields dynamically
-                    for field_name in dir(row):
-                        if not field_name.startswith("_"):
-                            field_value = getattr(row, field_name)
-                            if hasattr(field_value, "__class__"):
-                                # Handle nested objects
-                                nested_data = self._extract_nested_fields(field_value)
-                                if nested_data:
-                                    row_data[field_name] = nested_data
-                                    fields.add(field_name)
-                                    
-                    rows.append(row_data)
-                    
+                    # MessageToDict only emits set fields, so each row contains
+                    # exactly what the query selected.
+                    rows.append(
+                        MessageToDict(row._pb, preserving_proto_field_name=True)
+                    )
+
             return {
                 "success": True,
                 "query": query,
                 "rows": rows,
                 "row_count": len(rows),
-                "fields": list(fields),
+                "fields": field_paths,
             }
-            
+
         except GoogleAdsException as e:
             logger.error(f"Failed to run GAQL query: {e}")
             return self.error_handler.format_error_response(e)
         except Exception as e:
             logger.error(f"Unexpected error running GAQL query: {e}")
             raise
-            
-    def _extract_nested_fields(self, obj) -> Dict[str, Any]:
-        """Extract fields from nested objects."""
-        data = {}
-        
-        for field_name in dir(obj):
-            if not field_name.startswith("_"):
-                try:
-                    field_value = getattr(obj, field_name)
-                    
-                    # Skip methods
-                    if callable(field_value):
-                        continue
-                        
-                    # Handle enums
-                    if hasattr(field_value, "name"):
-                        data[field_name] = field_value.name
-                    # Handle numbers
-                    elif isinstance(field_value, (int, float)):
-                        # Convert micros to currency
-                        if field_name.endswith("_micros"):
-                            data[field_name.replace("_micros", "")] = micros_to_currency(field_value)
-                        else:
-                            data[field_name] = field_value
-                    # Handle strings and booleans
-                    elif isinstance(field_value, (str, bool)):
-                        data[field_name] = field_value
-                    # Handle nested objects recursively
-                    elif hasattr(field_value, "__class__"):
-                        nested = self._extract_nested_fields(field_value)
-                        if nested:
-                            data[field_name] = nested
-                            
-                except Exception:
-                    continue
-                    
-        return data
-        
+
     async def get_search_terms_report(
         self,
         customer_id: str,

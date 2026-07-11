@@ -1,10 +1,16 @@
 """FastMCP-based server for Google Ads API - wraps existing tools."""
 
 import os
+import sys
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
+import structlog
 from mcp.server.fastmcp import FastMCP
+
+# stdout carries the MCP JSON-RPC protocol; structlog must write to stderr or
+# log lines (auth, tool activity) corrupt protocol messages.
+structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
 
 from .auth import GoogleAdsAuthManager
 from .error_handler import ErrorHandler
@@ -258,6 +264,98 @@ async def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
 
 
 # =============================================================================
+# AD TOOLS
+# =============================================================================
+
+@mcp.tool()
+async def list_ads(
+    customer_id: str,
+    ad_group_id: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List ads with headlines, descriptions, final URLs, and statuses.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Filter by ad group (optional)
+        campaign_id: Filter by campaign (optional)
+        status: Filter by ad status: ENABLED, PAUSED, or REMOVED (optional)
+    """
+    tools = _get_tools()
+    return await tools["ads"].list_ads(customer_id, ad_group_id, campaign_id, status)
+
+
+@mcp.tool()
+async def create_responsive_search_ad(
+    customer_id: str,
+    ad_group_id: str,
+    headlines: List[str],
+    descriptions: List[str],
+    final_urls: List[str],
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a responsive search ad.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Target ad group ID
+        headlines: 3-15 headlines (30 chars max each)
+        descriptions: 2-4 descriptions (90 chars max each)
+        final_urls: Landing page URLs
+        path1: Display path 1 (optional)
+        path2: Display path 2 (optional)
+    """
+    tools = _get_tools()
+    return await tools["ads"].create_responsive_search_ad(
+        customer_id, ad_group_id, headlines, descriptions, final_urls, path1, path2
+    )
+
+
+@mcp.tool()
+async def update_ad(
+    customer_id: str,
+    ad_group_id: str,
+    ad_id: str,
+    headlines: Optional[List[str]] = None,
+    descriptions: Optional[List[str]] = None,
+    final_urls: Optional[List[str]] = None,
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Update an existing ad's content, final URLs, or status.
+
+    Only the provided fields change. Content and URL changes trigger ad
+    re-review by Google.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Parent ad group ID
+        ad_id: Ad ID to update
+        headlines: Replacement headlines for responsive search ads (max 15)
+        descriptions: Replacement descriptions (max 4)
+        final_urls: Replacement landing page URLs
+        path1: Display path 1
+        path2: Display path 2
+        status: ENABLED or PAUSED
+    """
+    tools = _get_tools()
+    return await tools["ads"].update_ad(
+        customer_id,
+        ad_group_id,
+        ad_id,
+        headlines,
+        descriptions,
+        final_urls,
+        path1,
+        path2,
+        status,
+    )
+
+
+# =============================================================================
 # REPORTING TOOLS
 # =============================================================================
 
@@ -276,7 +374,7 @@ async def execute_gaql(
     - Geography: SELECT geographic_view.country_criterion_id, metrics.cost_micros FROM geographic_view
     """
     tools = _get_tools()
-    return await tools["reporting"].execute_query(customer_id, query)
+    return await tools["reporting"].run_gaql_query(customer_id, query)
 
 
 @mcp.tool()

@@ -5,6 +5,7 @@ import structlog
 
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
+from google.protobuf.field_mask_pb2 import FieldMask
 
 logger = structlog.get_logger(__name__)
 
@@ -320,84 +321,101 @@ class AdTools:
         path2: Optional[str] = None,
         status: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Update an existing ad."""
+        """Update an existing ad.
+
+        Status changes go through AdGroupAdService (status lives on the
+        AdGroupAd resource). Ad content changes (headlines, descriptions,
+        final URLs, display paths) go through AdService, the only service
+        that can mutate Ad fields. Content and URL changes trigger ad
+        re-review by Google.
+        """
         try:
             client = self.auth_manager.get_client(customer_id)
-            ad_group_ad_service = client.get_service("AdGroupAdService")
-            
-            # Create update operation
-            ad_group_ad_operation = client.get_type("AdGroupAdOperation")
-            ad_group_ad = ad_group_ad_operation.update
-            
-            # Set the ad resource name
-            ad_group_ad.resource_name = client.get_service("AdGroupAdService").ad_group_ad_path(
-                customer_id, ad_group_id, ad_id
-            )
-            
-            # Update fields based on what's provided
-            from google.protobuf.field_mask_pb2 import FieldMask
-            update_mask = FieldMask()
-            
-            # Update status if provided
+
+            updated_fields = []
+            resource_names = []
+
             if status:
+                ad_group_ad_service = client.get_service("AdGroupAdService")
+                ad_group_ad_operation = client.get_type("AdGroupAdOperation")
+                ad_group_ad = ad_group_ad_operation.update
+                ad_group_ad.resource_name = ad_group_ad_service.ad_group_ad_path(
+                    customer_id, ad_group_id, ad_id
+                )
                 if status.upper() == "ENABLED":
                     ad_group_ad.status = client.enums.AdGroupAdStatusEnum.ENABLED
                 elif status.upper() == "PAUSED":
                     ad_group_ad.status = client.enums.AdGroupAdStatusEnum.PAUSED
-                update_mask.paths.append("status")
-            
-            # Update ad content if provided (for responsive search ads)
+                else:
+                    return {
+                        "success": False,
+                        "error": f"Unsupported status: {status} (use ENABLED or PAUSED)",
+                    }
+                client.copy_from(
+                    ad_group_ad_operation.update_mask, FieldMask(paths=["status"])
+                )
+                response = ad_group_ad_service.mutate_ad_group_ads(
+                    customer_id=customer_id,
+                    operations=[ad_group_ad_operation],
+                )
+                updated_fields.append("status")
+                resource_names.append(response.results[0].resource_name)
+
             if headlines or descriptions or final_urls or path1 is not None or path2 is not None:
+                ad_service = client.get_service("AdService")
+                ad_operation = client.get_type("AdOperation")
+                ad = ad_operation.update
+                ad.resource_name = ad_service.ad_path(customer_id, ad_id)
+                mask_paths = []
+
                 if headlines:
-                    ad_group_ad.ad.responsive_search_ad.headlines.clear()
-                    for i, headline in enumerate(headlines[:15]):  # Max 15 headlines
+                    for headline in headlines[:15]:  # Max 15 headlines
                         headline_asset = client.get_type("AdTextAsset")
                         headline_asset.text = headline
-                        ad_group_ad.ad.responsive_search_ad.headlines.append(headline_asset)
-                    update_mask.paths.append("ad.responsive_search_ad.headlines")
-                
+                        ad.responsive_search_ad.headlines.append(headline_asset)
+                    mask_paths.append("responsive_search_ad.headlines")
+
                 if descriptions:
-                    ad_group_ad.ad.responsive_search_ad.descriptions.clear()
-                    for i, description in enumerate(descriptions[:4]):  # Max 4 descriptions
+                    for description in descriptions[:4]:  # Max 4 descriptions
                         description_asset = client.get_type("AdTextAsset")
                         description_asset.text = description
-                        ad_group_ad.ad.responsive_search_ad.descriptions.append(description_asset)
-                    update_mask.paths.append("ad.responsive_search_ad.descriptions")
-                
+                        ad.responsive_search_ad.descriptions.append(description_asset)
+                    mask_paths.append("responsive_search_ad.descriptions")
+
                 if final_urls:
-                    ad_group_ad.ad.final_urls.clear()
-                    ad_group_ad.ad.final_urls.extend(final_urls)
-                    update_mask.paths.append("ad.final_urls")
-                
-                # Update display paths
+                    ad.final_urls.extend(final_urls)
+                    mask_paths.append("final_urls")
+
                 if path1 is not None:
-                    ad_group_ad.ad.responsive_search_ad.path1 = path1
-                    update_mask.paths.append("ad.responsive_search_ad.path1")
-                
+                    ad.responsive_search_ad.path1 = path1
+                    mask_paths.append("responsive_search_ad.path1")
+
                 if path2 is not None:
-                    ad_group_ad.ad.responsive_search_ad.path2 = path2
-                    update_mask.paths.append("ad.responsive_search_ad.path2")
-            
-            # Set the update mask
-            ad_group_ad_operation.update_mask = update_mask
-            
-            # Execute the update
-            response = ad_group_ad_service.mutate_ad_group_ads(
-                customer_id=customer_id,
-                operations=[ad_group_ad_operation]
-            )
-            
+                    ad.responsive_search_ad.path2 = path2
+                    mask_paths.append("responsive_search_ad.path2")
+
+                client.copy_from(ad_operation.update_mask, FieldMask(paths=mask_paths))
+                response = ad_service.mutate_ads(
+                    customer_id=customer_id,
+                    operations=[ad_operation],
+                )
+                updated_fields.extend(mask_paths)
+                resource_names.append(response.results[0].resource_name)
+
+            if not updated_fields:
+                return {"success": False, "error": "No fields provided to update"}
+
             return {
                 "success": True,
                 "ad_id": ad_id,
-                "updated_fields": list(update_mask.paths),
-                "resource_name": response.results[0].resource_name,
+                "updated_fields": updated_fields,
+                "resource_names": resource_names,
             }
-            
+
         except GoogleAdsException as e:
             logger.error(f"Failed to update ad: {e}")
             raise
-    
+
     async def pause_ad(
         self,
         customer_id: str,
