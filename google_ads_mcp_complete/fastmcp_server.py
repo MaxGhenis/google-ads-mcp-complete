@@ -141,6 +141,23 @@ async def add_negative_keywords(
 
 
 @mcp.tool()
+async def pause_keyword(
+    customer_id: str,
+    ad_group_id: str,
+    keyword_id: str,
+) -> Dict[str, Any]:
+    """Pause one keyword in an ad group.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Ad group that holds the keyword
+        keyword_id: Criterion ID of the keyword (ad_group_criterion.criterion_id)
+    """
+    tools = _get_tools()
+    return await tools["keywords"].pause_keyword(customer_id, ad_group_id, keyword_id)
+
+
+@mcp.tool()
 async def list_keywords(
     customer_id: str,
     ad_group_id: Optional[str] = None,
@@ -195,7 +212,7 @@ async def get_campaign_performance(
 ) -> Dict[str, Any]:
     """Get campaign performance metrics."""
     tools = _get_tools()
-    return await tools["campaigns"].get_campaign_performance(
+    return await tools["reporting"].get_campaign_performance(
         customer_id, campaign_id, date_range
     )
 
@@ -211,7 +228,7 @@ async def pause_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
 async def enable_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
     """Enable/resume a paused campaign."""
     tools = _get_tools()
-    return await tools["campaigns"].enable_campaign(customer_id, campaign_id)
+    return await tools["campaigns"].resume_campaign(customer_id, campaign_id)
 
 
 # =============================================================================
@@ -253,14 +270,18 @@ async def create_ad_group(
 async def pause_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
     """Pause an ad group."""
     tools = _get_tools()
-    return await tools["ad_groups"].pause_ad_group(customer_id, ad_group_id)
+    return await tools["ad_groups"].update_ad_group(
+        customer_id, ad_group_id, status="PAUSED"
+    )
 
 
 @mcp.tool()
 async def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
     """Enable an ad group."""
     tools = _get_tools()
-    return await tools["ad_groups"].enable_ad_group(customer_id, ad_group_id)
+    return await tools["ad_groups"].update_ad_group(
+        customer_id, ad_group_id, status="ENABLED"
+    )
 
 
 # =============================================================================
@@ -384,7 +405,12 @@ async def get_account_overview(
 ) -> Dict[str, Any]:
     """Get high-level account performance overview."""
     tools = _get_tools()
-    return await tools["reporting"].get_account_overview(customer_id, date_range)
+    return await tools["reporting"].run_gaql_query(
+        customer_id,
+        "SELECT customer.id, customer.descriptive_name, metrics.impressions, "
+        "metrics.clicks, metrics.cost_micros, metrics.ctr, metrics.conversions "
+        f"FROM customer WHERE segments.date DURING {date_range}",
+    )
 
 
 def main():
