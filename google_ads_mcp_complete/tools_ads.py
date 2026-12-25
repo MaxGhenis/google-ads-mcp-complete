@@ -17,6 +17,37 @@ class AdTools:
         self.auth_manager = auth_manager
         self.error_handler = error_handler
         
+    async def pause_asset_link(
+        self,
+        customer_id: str,
+        level: str,
+        asset_id: str,
+        field_type: str,
+        parent_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Pause the link between an asset and a campaign, ad group or account."""
+        kinds = {
+            "campaign": ("CampaignAsset", "campaign_asset", "mutate_campaign_assets"),
+            "ad_group": ("AdGroupAsset", "ad_group_asset", "mutate_ad_group_assets"),
+            "customer": ("CustomerAsset", "customer_asset", "mutate_customer_assets"),
+        }
+        if level not in kinds or (level == "customer") != (parent_id is None):
+            return {"success": False, "error": "Give campaign or ad_group with parent_id, or customer without it"}
+        type_name, path, mutate = kinds[level]
+        try:
+            client = self.auth_manager.get_client(customer_id)
+            service = client.get_service(f"{type_name}Service")
+            parts = [p for p in (customer_id, parent_id, asset_id, field_type.upper()) if p]
+            operation = client.get_type(f"{type_name}Operation")
+            operation.update.resource_name = getattr(service, f"{path}_path")(*parts)
+            operation.update.status = client.enums.AssetLinkStatusEnum.PAUSED
+            client.copy_from(operation.update_mask, FieldMask(paths=["status"]))
+            response = getattr(service, mutate)(customer_id=customer_id, operations=[operation])
+            return {"success": True, "status": "PAUSED", "resource_name": response.results[0].resource_name}
+        except GoogleAdsException as e:
+            logger.error(f"Failed to pause asset link: {e}")
+            return {"success": False, "error": str(e), "error_type": "GoogleAdsException"}
+
     async def create_responsive_search_ad(
         self,
         customer_id: str,

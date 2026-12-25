@@ -125,3 +125,39 @@ async def test_create_ad_and_pause_ad(sent):
     assert method == "mutate_ad_group_ads"
     assert old.update.status.name == "PAUSED"
     assert list(old.update_mask.paths) == ["status"]
+
+
+@pytest.mark.asyncio
+async def test_phrase_negative(sent):
+    result = await server.add_negative_keywords(
+        CUSTOMER, ["non cash"], ad_group_id=GROUP, match_type="phrase"
+    )
+    assert result["success"], result
+    [(_, [op])] = sent
+    assert op.create.negative and op.create.keyword.match_type.name == "PHRASE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "level, parent, method, name",
+    [
+        ("campaign", CAMPAIGN, "mutate_campaign_assets", f"{CUSTOMER}~{CAMPAIGN}~{ITEM}~SITELINK"),
+        ("ad_group", GROUP, "mutate_ad_group_assets", f"{CUSTOMER}~{GROUP}~{ITEM}~SITELINK"),
+        ("customer", None, "mutate_customer_assets", f"{CUSTOMER}~{ITEM}~SITELINK"),
+    ],
+)
+async def test_pause_asset_link(sent, level, parent, method, name):
+    result = await server.pause_asset_link(CUSTOMER, level, ITEM, "sitelink", parent)
+    assert result["success"], result
+    [(sent_method, [op])] = sent
+    assert (sent_method, op.update.resource_name) == (method, name)
+    assert op.update.status.name == "PAUSED"
+    assert list(op.update_mask.paths) == ["status"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level, parent", [("campaign", None), ("customer", GROUP), ("other", GROUP)])
+async def test_pause_asset_link_refuses_a_mismatched_level(sent, level, parent):
+    result = await server.pause_asset_link(CUSTOMER, level, ITEM, "SITELINK", parent)
+    assert not result["success"]
+    assert sent == []

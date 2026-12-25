@@ -123,7 +123,8 @@ class KeywordTools:
         customer_id: str,
         keywords: List[str],
         campaign_id: Optional[str] = None,
-        ad_group_id: Optional[str] = None
+        ad_group_id: Optional[str] = None,
+        match_type: str = "BROAD",
     ) -> Dict[str, Any]:
         """Add negative keywords at campaign or ad group level.
         
@@ -156,7 +157,7 @@ class KeywordTools:
                     # Create KeywordInfo object properly
                     keyword_info = client.get_type("KeywordInfo")
                     keyword_info.text = keyword_text
-                    keyword_info.match_type = client.enums.KeywordMatchTypeEnum.BROAD
+                    keyword_info.match_type = client.enums.KeywordMatchTypeEnum[match_type.upper()]
                     criterion.keyword = keyword_info
                     
                     operations.append(operation)
@@ -186,7 +187,7 @@ class KeywordTools:
                     # Create KeywordInfo object properly
                     keyword_info = client.get_type("KeywordInfo")
                     keyword_info.text = keyword_text
-                    keyword_info.match_type = client.enums.KeywordMatchTypeEnum.BROAD
+                    keyword_info.match_type = client.enums.KeywordMatchTypeEnum[match_type.upper()]
                     criterion.keyword = keyword_info
                     
                     operations.append(operation)

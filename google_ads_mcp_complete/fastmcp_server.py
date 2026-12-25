@@ -123,6 +123,7 @@ async def add_negative_keywords(
     keywords: List[str],
     campaign_id: Optional[str] = None,
     ad_group_id: Optional[str] = None,
+    match_type: str = "BROAD",
 ) -> Dict[str, Any]:
     """Add negative keywords at campaign or ad group level.
 
@@ -131,12 +132,13 @@ async def add_negative_keywords(
         keywords: List of keyword strings to add as negatives
         campaign_id: Campaign ID (for campaign-level negatives)
         ad_group_id: Ad group ID (for ad group-level negatives)
+        match_type: BROAD (blocks the words in any order), PHRASE or EXACT
 
     Note: Provide either campaign_id OR ad_group_id, not both.
     """
     tools = _get_tools()
     return await tools["keywords"].add_negative_keywords(
-        customer_id, keywords, campaign_id, ad_group_id
+        customer_id, keywords, campaign_id, ad_group_id, match_type
     )
 
 
@@ -373,6 +375,29 @@ async def update_ad(
         path1,
         path2,
         status,
+    )
+
+
+@mcp.tool()
+async def pause_asset_link(
+    customer_id: str,
+    level: str,
+    asset_id: str,
+    field_type: str,
+    parent_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Stop one sitelink, callout or other asset from showing at one level.
+
+    Args:
+        customer_id: Google Ads customer ID
+        level: "campaign", "ad_group" or "customer" (the whole account)
+        asset_id: Asset ID
+        field_type: SITELINK, CALLOUT, STRUCTURED_SNIPPET, ...
+        parent_id: Campaign or ad group ID; leave out for "customer"
+    """
+    tools = _get_tools()
+    return await tools["ads"].pause_asset_link(
+        customer_id, level, asset_id, field_type, parent_id
     )
 
 
