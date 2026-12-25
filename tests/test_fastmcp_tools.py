@@ -1,6 +1,7 @@
 """Check every tool's route, and the exact request each write tool builds. Nothing is sent."""
 
 import inspect
+import json
 import re
 from types import SimpleNamespace
 
@@ -161,3 +162,21 @@ async def test_pause_asset_link_refuses_a_mismatched_level(sent, level, parent):
     result = await server.pause_asset_link(CUSTOMER, level, ITEM, "SITELINK", parent)
     assert not result["success"]
     assert sent == []
+
+
+def test_a_rejected_query_returns_googles_message_as_plain_json():
+    from google.ads.googleads.errors import GoogleAdsException
+    from google.ads.googleads.v26.errors.types.errors import GoogleAdsFailure
+
+    failure = GoogleAdsFailure(errors=[{
+        "error_code": {"query_error": "PROHIBITED_RESOURCE_TYPE_IN_SELECT_CLAUSE"},
+        "message": "Cannot select fields from the following resource: 'CAMPAIGN_BUDGET'",
+        "trigger": {"string_value": "campaign_budget.amount_micros"},
+        "location": {"field_path_elements": [{"field_name": "query"}]},
+    }])
+    answer = ErrorHandler().format_error_response(GoogleAdsException(None, None, failure, "id"))
+    text = json.dumps(answer)
+    assert "CAMPAIGN_BUDGET" in text
+    assert answer["errors"][0]["type"] == "query_error.PROHIBITED_RESOURCE_TYPE_IN_SELECT_CLAUSE"
+    assert answer["errors"][0]["trigger"] == "campaign_budget.amount_micros"
+    assert answer["errors"][0]["location"] == "query"
