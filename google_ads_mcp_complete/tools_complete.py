@@ -272,6 +272,7 @@ class GoogleAdsTools:
                     "final_urls": {"type": "array", "required": True},
                     "path1": {"type": "string"},
                     "path2": {"type": "string"},
+                    "status": {"type": "string"},
                 },
             },
             "create_expanded_text_ad": {
