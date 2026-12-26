@@ -1,6 +1,5 @@
 """Reporting and analytics tools for Google Ads API v20."""
 
-import re
 from typing import Any, Dict, List, Optional
 from datetime import datetime, date, timedelta
 import structlog
@@ -23,17 +22,62 @@ RATIOS = {
 # Google gives no numerator for this one, so weight it by its denominator.
 WEIGHTED = {"conversions_from_interactions_rate": "interactions"}
 
-# Counts and amounts that add up across campaigns.
-COUNTS = re.compile(
-    r"(?!.*(average|unique|lift|incremental|_per_|relative))"
-    r"(\w+_)?("
-    r"(clicks|impressions|interactions|engagements|queries|views|conversions|installs|calls|chats"
-    r"|forwards|saves|orders|units_sold|likes|shares|comments|conversions_value)(_by_conversion_date)?"
-    r"|conversions_from_(click_to_call|directions|menu|order|other_engagement|store_visit|store_website"
-    r"|location_asset_\w+)"
-    r"|(cost|revenue|gross_profit|cost_of_goods_sold|conversions_value)_micros"
-    r")"
-)
+# Counts and amounts that add up across campaigns: every v26 metric except
+# rates, averages, scores, estimates and people or ads counted more than once.
+# The rest are named in "not_totaled".
+ADDITIVE = frozenset("""
+    active_view_audibility_measurable_impressions active_view_audible_impressions
+    active_view_audible_thirty_seconds_impressions active_view_audible_two_seconds_impressions
+    active_view_impressions active_view_measurable_cost_micros
+    active_view_measurable_impressions all_conversions all_conversions_by_conversion_date
+    all_conversions_from_click_to_call all_conversions_from_directions
+    all_conversions_from_location_asset_click_to_call
+    all_conversions_from_location_asset_directions all_conversions_from_location_asset_menu
+    all_conversions_from_location_asset_order
+    all_conversions_from_location_asset_other_engagement
+    all_conversions_from_location_asset_store_visits all_conversions_from_location_asset_website
+    all_conversions_from_menu all_conversions_from_order all_conversions_from_other_engagement
+    all_conversions_from_store_visit all_conversions_from_store_website all_conversions_value
+    all_conversions_value_by_conversion_date all_cost_of_goods_sold_micros
+    all_cross_sell_cost_of_goods_sold_micros all_cross_sell_gross_profit_micros
+    all_cross_sell_revenue_micros all_cross_sell_units_sold all_gross_profit_micros
+    all_lead_cost_of_goods_sold_micros all_lead_gross_profit_micros all_lead_revenue_micros
+    all_lead_units_sold all_new_customer_lifetime_value all_orders all_revenue_micros
+    all_units_sold all_value_adjustment biddable_app_install_conversions
+    biddable_app_post_install_conversions biddable_cohort_app_post_install_conversions
+    biddable_indirect_install_first_in_app_conversion_micros clicks combined_clicks
+    combined_queries control_clicks control_conversion_value control_conversions
+    control_cost_micros control_impressions conversions conversions_by_conversion_date
+    conversions_value conversions_value_by_conversion_date cost_micros cost_of_goods_sold_micros
+    coviewed_impressions cross_device_conversions cross_device_conversions_by_conversion_date
+    cross_device_conversions_value cross_device_conversions_value_by_conversion_date
+    cross_device_conversions_value_micros cross_sell_cost_of_goods_sold_micros
+    cross_sell_gross_profit_micros cross_sell_revenue_micros cross_sell_units_sold
+    current_model_attributed_conversions current_model_attributed_conversions_value
+    eligible_impressions_from_location_asset_store_reach engagements general_invalid_clicks
+    gmail_forwards gmail_saves gmail_secondary_clicks gross_profit_micros
+    hotel_eligible_impressions hotel_expected_commission_cost impressions
+    impressions_from_store_reach interactions invalid_clicks lead_cost_of_goods_sold_micros
+    lead_gross_profit_micros lead_revenue_micros lead_units_sold message_chats
+    message_impressions new_customer_lifetime_value orders organic_clicks organic_impressions
+    organic_queries original_conversion_value phone_calls phone_impressions
+    platform_comparable_conversions platform_comparable_conversions_by_conversion_date
+    platform_comparable_conversions_value
+    platform_comparable_conversions_value_by_conversion_date primary_impressions
+    publisher_organic_clicks publisher_purchased_clicks publisher_unknown_clicks
+    results_conversions_purchase revenue_micros sk_ad_network_installs
+    sk_ad_network_total_conversions store_visits_last_click_model_attributed_conversions
+    units_sold value_adjustment vertical_ads_potential_impressions video_trueview_views
+    video_watch_time_duration_millis view_through_conversions
+    view_through_conversions_from_location_asset_click_to_call
+    view_through_conversions_from_location_asset_directions
+    view_through_conversions_from_location_asset_menu
+    view_through_conversions_from_location_asset_order
+    view_through_conversions_from_location_asset_other_engagement
+    view_through_conversions_from_location_asset_store_visits
+    view_through_conversions_from_location_asset_website youtube_comments youtube_likes
+    youtube_shares
+""".split())
 
 
 def _format_metric(name: str, value: float) -> Any:
@@ -97,7 +141,7 @@ class ReportingTools:
             )
             
             campaigns = []
-            sums = {m: 0 for m in selected if m in WEIGHTED or COUNTS.fullmatch(m)}
+            sums = {m: 0 for m in selected if m in WEIGHTED or m in ADDITIVE}
             
             for row in response:
                 campaign_data = {

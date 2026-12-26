@@ -7,6 +7,7 @@ from pathlib import Path
 
 import structlog
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 # stdout carries the MCP JSON-RPC protocol; structlog must write to stderr or
 # log lines (auth, tool activity) corrupt protocol messages.
@@ -20,8 +21,29 @@ from .tools_ad_groups import AdGroupTools
 from .tools_ads import AdTools
 from .tools_reporting import ReportingTools
 
+
+class StrictFastMCP(FastMCP):
+    """Refuses arguments FastMCP would drop, so a misspelled one can't change the wrong thing.
+
+    FastMCP ignores names a tool doesn't have, and reads the text "null" as
+    "not given". Either way a call would run without something it asked for.
+    """
+
+    async def call_tool(self, name, arguments):
+        tool = self._tool_manager.get_tool(name)
+        if tool:
+            known = tool.parameters["properties"]
+            unknown = sorted(set(arguments) - set(known))
+            if unknown:
+                raise ToolError(f"{name} has no {', '.join(unknown)}; it takes {', '.join(known)}. Nothing was run")
+            null = sorted(k for k, v in arguments.items() if isinstance(v, str) and v.strip() == "null")
+            if null:
+                raise ToolError(f'{", ".join(null)} can\'t be the text "null"; leave it out instead. Nothing was run')
+        return await super().call_tool(name, arguments)
+
+
 # Initialize FastMCP server
-mcp = FastMCP(
+mcp = StrictFastMCP(
     "google-ads-complete",
     instructions="""Google Ads MCP Server with COMPLETE read AND write capabilities.
 

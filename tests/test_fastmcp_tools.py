@@ -15,6 +15,9 @@ from google.ads.googleads.v26.services.types.google_ads_service import (
     MutateGoogleAdsResponse,
 )
 from google.auth.credentials import AnonymousCredentials
+from google.protobuf.field_mask_pb2 import FieldMask
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.shared.memory import create_connected_server_and_client_session
 
 from google_ads_mcp_complete import fastmcp_server as server
 from google_ads_mcp_complete.error_handler import ErrorHandler
@@ -32,6 +35,38 @@ CLASSES = {
     "reporting": ReportingTools,
 }
 CUSTOMER, CAMPAIGN, GROUP, ITEM = "0000000000", "1", "2", "3"
+
+
+ROOT = GoogleAdsRow.pb(GoogleAdsRow()).DESCRIPTOR
+
+
+def _missing(parts):
+    """The first part of a field path that v26 doesn't have, or None. Stops at a plain value."""
+    message = ROOT
+    for part in parts:
+        if message is None:
+            return None
+        field = message.fields_by_name.get(part) or message.fields_by_name.get(f"{part}_")
+        if field is None:
+            return part
+        message = None if field.is_repeated else field.message_type
+    return None
+
+
+def _selected(query):
+    """The fields a query selects. Fails on any field, or table, that v26 doesn't have."""
+    paths = re.findall(r"[a-z_]\w*(?:\.\w+)+", re.sub(r"'[^']*'", "", query))
+    assert [p for p in paths if _missing(p.split("."))] == []
+    fields, table = re.fullmatch(r"\s*SELECT\s+(.+?)\s+FROM\s+(\w+)\b.*", query, re.S).groups()
+    assert table in ROOT.fields_by_name
+    return re.split(r"\s*,\s*", fields)
+
+
+def _only(fields, row):
+    """The row with just these fields filled in, as Google returns it."""
+    answer = GoogleAdsRow()
+    FieldMask(paths=fields).MergeMessage(GoogleAdsRow.pb(row), GoogleAdsRow.pb(answer))
+    return answer
 
 
 class FakeService:
@@ -54,9 +89,12 @@ class FakeService:
             return real
 
         def call(*args, **kwargs):
-            if method == "search":
+            if method in ("search", "search_stream"):
                 self.client.queries.append(kwargs["query"])
-                return self.client.rows
+                fields = _selected(kwargs["query"])
+                rows = [_only(fields, row) for row in self.client.rows]
+                batch = SimpleNamespace(results=rows, field_mask=FieldMask(paths=fields))
+                return rows if method == "search" else [batch]
             operations = list(kwargs.get("operations") or kwargs["mutate_operations"])
             self.client.sent.append((method, operations))
             if method == "mutate":
@@ -193,6 +231,62 @@ async def test_pause_asset_link_refuses_a_mismatched_level(sent, level, parent):
     result = await server.pause_asset_link(CUSTOMER, level, ITEM, "SITELINK", parent)
     assert not result["success"]
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level, asset, kind, parent", [
+    ("campaign", ITEM, "SITELINK", ""), ("ad_group", ITEM, "SITELINK", "  "), ("ad_group", ITEM, "SITELINK", "2~9"),
+    ("customer", "", "SITELINK", None), ("campaign", ITEM, "", CAMPAIGN), ("campaign", ITEM, "SITELNK", CAMPAIGN),
+])
+async def test_pause_asset_link_refuses_unusable_ids_and_types(sent, level, asset, kind, parent):
+    result = await server.pause_asset_link(CUSTOMER, level, asset, kind, parent)
+    assert not result["success"] and "nothing changed" in result["error"]
+    assert sent == []
+
+
+AD = {"customer_id": CUSTOMER, "ad_group_id": GROUP, "ad_id": ITEM, "status": "ENABLED"}
+LINK = {"customer_id": CUSTOMER, "level": "customer", "asset_id": ITEM, "field_type": "SITELINK"}
+WORDS_TO_BLOCK = {"customer_id": CUSTOMER, "keywords": ["x"], "ad_group_id": GROUP}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, call", [
+    ("update_ad", AD | {"final_url": "https://example.com/"}),
+    ("update_ad", AD | {"final_urls": "null"}),
+    ("update_ad", AD | {"path1": " null "}),
+    ("pause_asset_link", LINK | {"ad_group_id": GROUP}),
+    ("pause_asset_link", LINK | {"parent_id": "null"}),
+    ("add_negative_keywords", WORDS_TO_BLOCK | {"campaign_id": "null"}),
+    ("add_negative_keywords", WORDS_TO_BLOCK | {"match": "EXACT"}),
+])
+async def test_a_client_call_with_an_argument_that_would_be_dropped_changes_nothing(google, tool, call):
+    google.rows = [live_ad()]
+    async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
+        answer = await client.call_tool(tool, call)
+        assert answer.isError and "Nothing was run" in answer.content[0].text
+        assert google.sent == []
+        good = {"update_ad": AD, "pause_asset_link": LINK, "add_negative_keywords": WORDS_TO_BLOCK}[tool]
+        assert not (await client.call_tool(tool, good)).isError
+    assert len(google.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_every_tool_refuses_an_argument_it_does_not_have(google):
+    tools = await server.mcp.list_tools()
+    assert len(tools) >= 17
+    for tool in tools:
+        with pytest.raises(ToolError, match="has no not_a_setting"):
+            await server.mcp.call_tool(tool.name, {"not_a_setting": 1})
+    assert google.sent == google.queries == []
+
+
+def test_the_older_server_offers_match_type_for_blocked_words():
+    from google_ads_mcp_complete.tools_complete import GoogleAdsTools as Older
+
+    for name, setting in Older(None, None)._tools_registry.items():
+        taken = set(inspect.signature(setting["handler"]).parameters)
+        assert set(setting["parameters"]) <= taken, name
+    assert "match_type" in Older(None, None)._tools_registry["add_negative_keywords"]["parameters"]
 
 
 def test_a_rejected_query_returns_googles_message_as_plain_json():
@@ -343,13 +437,15 @@ async def test_blocked_words_need_exactly_one_place(sent, where):
 
 @pytest.mark.asyncio
 async def test_campaign_blocked_words_and_status(sent):
-    assert (await server.add_negative_keywords(CUSTOMER, ["x"], campaign_id=CAMPAIGN))["success"]
+    assert (await server.add_negative_keywords(CUSTOMER, ["x"], CAMPAIGN, match_type="EXACT"))["success"]
     assert (await server.pause_campaign(CUSTOMER, CAMPAIGN))["success"]
     assert (await server.enable_campaign(CUSTOMER, CAMPAIGN))["success"]
     (m1, [word]), (m2, [pause]), (m3, [enable]) = sent
     assert (m1, m2, m3) == ("mutate_campaign_criteria", "mutate_campaigns", "mutate_campaigns")
     assert word.create.negative and word.create.campaign == f"customers/{CUSTOMER}/campaigns/{CAMPAIGN}"
+    assert word.create.keyword.text == "x" and word.create.keyword.match_type.name == "EXACT"
     assert (pause.update.status.name, enable.update.status.name) == ("PAUSED", "ENABLED")
+    assert {o.update.resource_name for o in (pause, enable)} == {f"customers/{CUSTOMER}/campaigns/{CAMPAIGN}"}
     assert list(pause.update_mask.paths) == list(enable.update_mask.paths) == ["status"]
 
 
@@ -381,8 +477,8 @@ def campaign_row(clicks, impressions, cost, conversions, **more):
         "clicks": clicks, "impressions": impressions, "interactions": clicks, "cost_micros": cost,
         "conversions": conversions, "ctr": clicks / impressions, "average_cpc": cost / clicks,
         "cost_per_conversion": cost / conversions if conversions else 0,
-        "conversions_from_interactions_rate": conversions / clicks, **more,
-    })
+        "conversions_from_interactions_rate": conversions / clicks,
+    } | more)
 
 
 @pytest.mark.asyncio
@@ -402,15 +498,72 @@ async def test_campaign_totals_of_rates_use_the_whole_account(google):
 @pytest.mark.asyncio
 async def test_other_counts_are_totaled_and_the_rest_named(google):
     google.rows = [
-        campaign_row(1, 1, 1, 1, engagements=5, invalid_clicks=4, unique_users=3, search_impression_share=0.5),
-        campaign_row(1, 1, 1, 1, engagements=6, invalid_clicks=7, unique_users=3, search_impression_share=0.7),
+        campaign_row(1, 1, 1, 1, video_watch_time_duration_millis=5, new_customer_lifetime_value=4, unique_users=3,
+                     search_impression_share=0.5),
+        campaign_row(1, 1, 1, 1, video_watch_time_duration_millis=6, new_customer_lifetime_value=7, unique_users=3,
+                     search_impression_share=0.7),
     ]
-    asked = ["engagements", "invalid_clicks", "unique_users", "search_impression_share"]
+    asked = ["video_watch_time_duration_millis", "new_customer_lifetime_value", "unique_users", "search_impression_share"]
     result = await server._get_tools()["reporting"].get_campaign_performance(CUSTOMER, metrics=asked)
     assert result["success"], result
-    assert result["total_metrics"] == {"engagements": 11, "invalid_clicks": 11}
+    assert result["total_metrics"] == {"video_watch_time_duration_millis": 11, "new_customer_lifetime_value": 11}
     assert result["not_totaled"] == ["unique_users", "search_impression_share"]
     assert result["campaigns"][1]["metrics"]["search_impression_share"] == 0.7
+
+
+@pytest.mark.asyncio
+async def test_a_conversion_rate_is_weighted_by_interactions_not_clicks(google):
+    google.rows = [
+        campaign_row(10, 100, 1, 5, interactions=20, conversions_from_interactions_rate=0.25),
+        campaign_row(90, 900, 1, 0, interactions=30, conversions_from_interactions_rate=0.0),
+    ]
+    result = await server.get_campaign_performance(CUSTOMER)
+    assert result["total_metrics"]["conversions_from_interactions_rate"] == "10.00%"
+
+
+@pytest.mark.asyncio
+async def test_a_report_on_one_campaign_asks_for_that_campaign(google):
+    assert (await server.get_campaign_performance(CUSTOMER, CAMPAIGN))["success"]
+    assert (await server.get_campaign_performance(CUSTOMER))["success"]
+    one, every = google.queries
+    assert f"AND campaign.id = {CAMPAIGN} " in one and "campaign.id =" not in every
+
+
+@pytest.mark.asyncio
+async def test_a_query_returns_plain_json_with_what_it_asked_for(google):
+    google.rows = [campaign_row(10, 100, 20_000_000, 5)]
+    result = await server.execute_gaql(CUSTOMER, "SELECT campaign.name, metrics.cost_micros FROM campaign")
+    assert json.loads(json.dumps(result))["rows"] == [{"campaign": {"name": "c"}, "metrics": {"cost_micros": "20000000"}}]
+    assert (result["row_count"], result["fields"]) == (1, ["campaign.name", "metrics.cost_micros"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report, more", [
+    ("list_campaigns", {}), ("list_ad_groups", {"campaign_id": CAMPAIGN}), ("list_ads", {"campaign_id": CAMPAIGN}),
+    ("list_keywords", {"ad_group_id": GROUP}), ("get_keyword_performance", {"ad_group_id": GROUP}),
+    ("get_account_overview", {}),
+])
+async def test_every_report_asks_v26_for_fields_it_has(google, report, more):
+    google.rows = [campaign_row(10, 100, 20_000_000, 5)]
+    result = await getattr(server, report)(CUSTOMER, **more)
+    assert result["success"], result
+    [query] = google.queries
+    assert all(f" = {value}" in query for value in more.values())
+
+
+def test_the_list_of_metrics_to_total_covers_v26_exactly():
+    from google_ads_mcp_complete.tools_reporting import ADDITIVE
+
+    # The rule that sorted v26's metrics into ones that add up and ones that don't. I checked the
+    # result against Google's field descriptions. It fails when Google adds or renames a metric.
+    not_additive = re.compile(
+        r"average|unique|_rate|percent|_share$|ctr|cp[cemv]$|_per_|^cost_per|^value_per|margin|p_value|_bound|score"
+        r"|viewability|measurability|lift|relative|incremental|point_estimate|^partner_match|^svr$|^linked_|_pinned_"
+    )
+    numbers = [f.name for f in ROOT.fields_by_name["metrics"].message_type.fields
+               if f.cpp_type in (f.CPPTYPE_DOUBLE, f.CPPTYPE_INT64) and not f.is_repeated]
+    assert len(numbers) > 350
+    assert {n for n in numbers if not not_additive.search(n)} == ADDITIVE
 
 
 def test_the_client_always_uses_proto_plus(monkeypatch):
@@ -425,25 +578,14 @@ def test_the_client_always_uses_proto_plus(monkeypatch):
     assert made["use_proto_plus"] is True
 
 
-ROOT = GoogleAdsRow.pb(GoogleAdsRow()).DESCRIPTOR
-
-
-def _missing(parts):
-    """The first part of a field path that v26 doesn't have, or None. Stops at a plain value."""
-    message = ROOT
-    for part in parts:
-        if message is None:
-            return None
-        field = message.fields_by_name.get(part) or message.fields_by_name.get(f"{part}_")
-        if field is None:
-            return part
-        message = None if field.is_repeated else field.message_type
-    return None
-
-
 def _named_in(tree):
     """Every field path in the text (queries, help) and in code that reads a result row."""
     for node in ast.walk(tree):
+        if isinstance(node, (ast.JoinedStr, ast.Constant)):
+            parts = node.values if isinstance(node, ast.JoinedStr) else [node]
+            text = "".join(str(p.value) if isinstance(p, ast.Constant) else "{}" for p in parts)
+            for fields in re.findall(r"\bSELECT\s(.+?)\sFROM\s+[a-z_]+\b", text, re.S):
+                yield from (path.split(".") for path in re.findall(r"[a-z_]+(?:\.\w+)+", fields))
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for path in re.findall(r"(?<![\w./])[a-z_]+(?:\.[a-z_][a-z_0-9]*)+", node.value):
                 if path.split(".")[0] in ROOT.fields_by_name:
@@ -464,7 +606,8 @@ def test_fields_named_in_queries_help_and_row_reads_exist_in_v26():
     for file in sorted(Path(server.__file__).parent.glob("*.py")):
         for parts in _named_in(ast.parse(file.read_text())):
             seen += 1
-            if _missing(parts):
+            # list_extensions in the older server reads a table Google removed. Renaming can't fix that.
+            if _missing(parts) and parts[0] != "extension_feed_item":
                 unknown.append((file.name, ".".join(parts)))
     names = {*RATIOS, *WEIGHTED, *WEIGHTED.values(), *(part for pair in RATIOS.values() for part in pair)}
     unknown += [name for name in names if _missing(["metrics", name])]

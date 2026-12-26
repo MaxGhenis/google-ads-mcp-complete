@@ -214,7 +214,7 @@ FROM campaign
 WHERE segments.date DURING LAST_30_DAYS
 
 -- Keywords with low CTR
-SELECT keyword.text, metrics.ctr, metrics.clicks, metrics.impressions
+SELECT ad_group_criterion.keyword.text, metrics.ctr, metrics.clicks, metrics.impressions
 FROM keyword_view
 WHERE metrics.ctr < 0.01 AND metrics.impressions > 100
 ```
@@ -294,7 +294,7 @@ LIMIT [number]
 ### Attributes
 - campaign.name, campaign.status, campaign.id
 - ad_group.name, ad_group.status, ad_group.id
-- keyword.text, keyword.match_type
+- ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type
 - ad_group_ad.ad.id, ad_group_ad.status
 
 ### Metrics
@@ -335,8 +335,8 @@ ORDER BY metrics.clicks DESC
 ### Keyword Performance
 ```sql
 SELECT
-  keyword.text,
-  keyword.match_type,
+  ad_group_criterion.keyword.text,
+  ad_group_criterion.keyword.match_type,
   metrics.clicks,
   metrics.conversions,
   metrics.cost_per_conversion

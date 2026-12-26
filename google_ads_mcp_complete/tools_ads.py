@@ -1,5 +1,6 @@
 """Ad management tools for Google Ads API v21."""
 
+import re
 from typing import Any, Dict, List, Optional
 import structlog
 
@@ -50,13 +51,18 @@ class AdTools:
         }
         if level not in kinds or (level == "customer") != (parent_id is None):
             return {"success": False, "error": "Give campaign or ad_group with parent_id, or customer without it"}
+        ids = [asset_id] if parent_id is None else [parent_id, asset_id]
+        if not all(re.fullmatch("[0-9]+", i) for i in ids):
+            return {"success": False, "error": f"IDs must be numbers (got {ids}); nothing changed"}
         type_name, path, mutate = kinds[level]
         try:
             client = self.auth_manager.get_client(customer_id)
+            kind = field_type.upper()
+            if kind not in client.enums.AssetFieldTypeEnum.__members__:
+                return {"success": False, "error": f"Google has no asset type {field_type!r}; nothing changed"}
             service = client.get_service(f"{type_name}Service")
-            parts = [p for p in (customer_id, parent_id, asset_id, field_type.upper()) if p]
             operation = client.get_type(f"{type_name}Operation")
-            operation.update.resource_name = getattr(service, f"{path}_path")(*parts)
+            operation.update.resource_name = getattr(service, f"{path}_path")(customer_id, *ids, kind)
             operation.update.status = client.enums.AssetLinkStatusEnum.PAUSED
             client.copy_from(operation.update_mask, FieldMask(paths=["status"]))
             response = getattr(service, mutate)(customer_id=customer_id, operations=[operation])
