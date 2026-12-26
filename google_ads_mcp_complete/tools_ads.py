@@ -7,6 +7,8 @@ from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 from google.protobuf.field_mask_pb2 import FieldMask
 
+from .utils import resource_id
+
 logger = structlog.get_logger(__name__)
 
 
@@ -56,9 +58,16 @@ class AdTools:
         descriptions: List[str],
         final_urls: List[str],
         path1: Optional[str] = None,
-        path2: Optional[str] = None
+        path2: Optional[str] = None,
+        status: str = "PAUSED",
     ) -> Dict[str, Any]:
-        """Create a responsive search ad."""
+        """Create a responsive search ad, paused unless status is ENABLED."""
+        status = status.upper()
+        if status not in ("ENABLED", "PAUSED"):
+            return {
+                "success": False,
+                "error": f"Unsupported status: {status} (use ENABLED or PAUSED)",
+            }
         try:
             client = self.auth_manager.get_client(customer_id)
             ad_group_ad_service = client.get_service("AdGroupAdService")
@@ -73,7 +82,7 @@ class AdTools:
             )
             
             # Set ad status
-            ad_group_ad.status = client.enums.AdGroupAdStatusEnum.ENABLED
+            ad_group_ad.status = client.enums.AdGroupAdStatusEnum[status]
             
             # Create the responsive search ad
             ad_group_ad.ad.type_ = client.enums.AdTypeEnum.RESPONSIVE_SEARCH_AD
@@ -110,7 +119,7 @@ class AdTools:
             
             # Extract ad ID from response
             ad_resource_name = response.results[0].resource_name
-            ad_id = ad_resource_name.split("/")[-1]
+            ad_id = resource_id(ad_resource_name)
             
             logger.info(
                 f"Created responsive search ad",
@@ -130,7 +139,7 @@ class AdTools:
                 "headlines_count": len(headlines),
                 "descriptions_count": len(descriptions),
                 "final_urls": final_urls,
-                "status": "ENABLED"
+                "status": status
             }
             
         except GoogleAdsException as e:
@@ -202,7 +211,7 @@ class AdTools:
             
             # Extract ad ID from response
             ad_resource_name = response.results[0].resource_name
-            ad_id = ad_resource_name.split("/")[-1]
+            ad_id = resource_id(ad_resource_name)
             
             logger.info(
                 f"Created expanded text ad",
@@ -358,13 +367,15 @@ class AdTools:
         AdGroupAd resource). Ad content changes (headlines, descriptions,
         final URLs, display paths) go through AdService, the only service
         that can mutate Ad fields. Content and URL changes trigger ad
-        re-review by Google.
+        re-review by Google. A call that changes both sends them in one
+        request, so Google applies both or neither.
         """
         try:
             client = self.auth_manager.get_client(customer_id)
 
             updated_fields = []
-            resource_names = []
+            ad_group_ad_operation = None
+            ad_operation = None
 
             if status:
                 ad_group_ad_service = client.get_service("AdGroupAdService")
@@ -385,14 +396,25 @@ class AdTools:
                 client.copy_from(
                     ad_group_ad_operation.update_mask, FieldMask(paths=["status"])
                 )
-                response = ad_group_ad_service.mutate_ad_group_ads(
-                    customer_id=customer_id,
-                    operations=[ad_group_ad_operation],
-                )
                 updated_fields.append("status")
-                resource_names.append(response.results[0].resource_name)
 
             if headlines or descriptions or final_urls or path1 is not None or path2 is not None:
+                # An ad's own resource name leaves out its ad group, so Google
+                # would accept a mismatched ad_group_id. Check it here.
+                matches = client.get_service("GoogleAdsService").search(
+                    customer_id=customer_id,
+                    query=(
+                        "SELECT ad_group_ad.ad.id FROM ad_group_ad "
+                        f"WHERE ad_group.id = {int(ad_group_id)} "
+                        f"AND ad_group_ad.ad.id = {int(ad_id)}"
+                    ),
+                )
+                if not list(matches):
+                    return {
+                        "success": False,
+                        "error": f"Ad {ad_id} is not in ad group {ad_group_id}; nothing changed",
+                    }
+
                 ad_service = client.get_service("AdService")
                 ad_operation = client.get_type("AdOperation")
                 ad = ad_operation.update
@@ -426,14 +448,34 @@ class AdTools:
                     mask_paths.append("responsive_search_ad.path2")
 
                 client.copy_from(ad_operation.update_mask, FieldMask(paths=mask_paths))
+                updated_fields.extend(mask_paths)
+
+            if ad_group_ad_operation is not None and ad_operation is not None:
+                both = [client.get_type("MutateOperation") for _ in range(2)]
+                client.copy_from(both[0].ad_group_ad_operation, ad_group_ad_operation)
+                client.copy_from(both[1].ad_operation, ad_operation)
+                response = client.get_service("GoogleAdsService").mutate(
+                    customer_id=customer_id,
+                    mutate_operations=both,
+                )
+                first, second = response.mutate_operation_responses
+                resource_names = [
+                    first.ad_group_ad_result.resource_name,
+                    second.ad_result.resource_name,
+                ]
+            elif ad_group_ad_operation is not None:
+                response = ad_group_ad_service.mutate_ad_group_ads(
+                    customer_id=customer_id,
+                    operations=[ad_group_ad_operation],
+                )
+                resource_names = [response.results[0].resource_name]
+            elif ad_operation is not None:
                 response = ad_service.mutate_ads(
                     customer_id=customer_id,
                     operations=[ad_operation],
                 )
-                updated_fields.extend(mask_paths)
-                resource_names.append(response.results[0].resource_name)
-
-            if not updated_fields:
+                resource_names = [response.results[0].resource_name]
+            else:
                 return {"success": False, "error": "No fields provided to update"}
 
             return {
@@ -524,7 +566,7 @@ class AdTools:
                     ad_group_ad.ad.responsive_search_ad.path2,
                     ad_group_ad.ad.final_urls,
                     ad_group_ad.ad.type,
-                    ad_group_ad.strength,
+                    ad_group_ad.ad_strength,
                     ad_group.id,
                     ad_group.name,
                     campaign.id,
@@ -563,7 +605,7 @@ class AdTools:
                     "campaign_name": str(row.campaign.name),
                     
                     # Ad Strength & Quality
-                    "ad_strength": str(row.ad_group_ad.strength.name) if hasattr(row.ad_group_ad, 'strength') and row.ad_group_ad.strength else "NOT_AVAILABLE",
+                    "ad_strength": str(row.ad_group_ad.ad_strength.name) if hasattr(row.ad_group_ad, 'ad_strength') and row.ad_group_ad.ad_strength else "NOT_AVAILABLE",
                     
                     # Review & Policy Status
                     "review_status": str(row.ad_group_ad.policy_summary.review_status.name) if hasattr(row.ad_group_ad, 'policy_summary') else "UNKNOWN",
@@ -685,7 +727,7 @@ class AdTools:
                     ad_group_ad.ad.name,
                     ad_group_ad.ad.responsive_search_ad.headlines,
                     ad_group_ad.ad.responsive_search_ad.descriptions,
-                    ad_group_ad.strength,
+                    ad_group_ad.ad_strength,
                     ad_group_ad.status,
                     metrics.clicks,
                     metrics.impressions,
@@ -723,7 +765,7 @@ class AdTools:
                 ad_data = {
                     "ad_id": str(row.ad_group_ad.ad.id),
                     "ad_name": str(row.ad_group_ad.ad.name) if row.ad_group_ad.ad.name else f"Ad {row.ad_group_ad.ad.id}",
-                    "ad_strength": str(row.ad_group_ad.strength.name) if hasattr(row.ad_group_ad, 'strength') and row.ad_group_ad.strength else "NOT_AVAILABLE",
+                    "ad_strength": str(row.ad_group_ad.ad_strength.name) if hasattr(row.ad_group_ad, 'ad_strength') and row.ad_group_ad.ad_strength else "NOT_AVAILABLE",
                     "status": str(row.ad_group_ad.status.name),
                     
                     # Core Performance Metrics
@@ -790,7 +832,7 @@ class AdTools:
                 SELECT
                     ad_group_ad.ad.id,
                     ad_group_ad.ad.name,
-                    ad_group_ad.strength,
+                    ad_group_ad.ad_strength,
                     ad_group_ad.status,
                     metrics.clicks,
                     metrics.impressions,
@@ -833,7 +875,7 @@ class AdTools:
                     "rank": 0,  # Will be set after sorting
                     "ad_id": str(row.ad_group_ad.ad.id),
                     "ad_name": str(row.ad_group_ad.ad.name) if row.ad_group_ad.ad.name else f"Ad {row.ad_group_ad.ad.id}",
-                    "ad_strength": str(row.ad_group_ad.strength.name) if hasattr(row.ad_group_ad, 'strength') and row.ad_group_ad.strength else "NOT_AVAILABLE",
+                    "ad_strength": str(row.ad_group_ad.ad_strength.name) if hasattr(row.ad_group_ad, 'ad_strength') and row.ad_group_ad.ad_strength else "NOT_AVAILABLE",
                     "status": str(row.ad_group_ad.status.name),
                     
                     # Performance metrics
@@ -927,7 +969,7 @@ class AdTools:
                 SELECT
                     ad_group_ad.ad.id,
                     ad_group_ad.ad.name,
-                    ad_group_ad.strength,
+                    ad_group_ad.ad_strength,
                     ad_group_ad.status,
                     metrics.clicks,
                     metrics.impressions,
@@ -983,7 +1025,7 @@ class AdTools:
                     "ad_name": str(row.ad_group_ad.ad.name) if row.ad_group_ad.ad.name else f"Ad {row.ad_group_ad.ad.id}",
                     "ad_group_name": str(row.ad_group.name),
                     "campaign_name": str(row.campaign.name),
-                    "strength": str(row.ad_group_ad.strength.name) if hasattr(row.ad_group_ad, 'strength') and row.ad_group_ad.strength else "NOT_AVAILABLE",
+                    "strength": str(row.ad_group_ad.ad_strength.name) if hasattr(row.ad_group_ad, 'ad_strength') and row.ad_group_ad.ad_strength else "NOT_AVAILABLE",
                     "clicks": clicks,
                     "cost": cost,
                     "conversions": conversions,
@@ -1241,7 +1283,7 @@ class AdTools:
                 SELECT
                     ad_group_ad.ad.id,
                     ad_group_ad.ad.name,
-                    ad_group_ad.strength,
+                    ad_group_ad.ad_strength,
                     metrics.clicks,
                     metrics.impressions,
                     metrics.cost_micros,
@@ -1258,7 +1300,7 @@ class AdTools:
                 SELECT
                     ad_group_ad.ad.id,
                     ad_group_ad.ad.name,
-                    ad_group_ad.strength,
+                    ad_group_ad.ad_strength,
                     metrics.clicks,
                     metrics.impressions,
                     metrics.cost_micros,
@@ -1279,7 +1321,7 @@ class AdTools:
                 ad_id = str(row.ad_group_ad.ad.id)
                 current_data[ad_id] = {
                     "ad_name": str(row.ad_group_ad.ad.name) if row.ad_group_ad.ad.name else f"Ad {ad_id}",
-                    "strength": str(row.ad_group_ad.strength.name) if hasattr(row.ad_group_ad, 'strength') and row.ad_group_ad.strength else "NOT_AVAILABLE",
+                    "strength": str(row.ad_group_ad.ad_strength.name) if hasattr(row.ad_group_ad, 'ad_strength') and row.ad_group_ad.ad_strength else "NOT_AVAILABLE",
                     "clicks": int(row.metrics.clicks) if hasattr(row, 'metrics') else 0,
                     "ctr": float(row.metrics.ctr) if hasattr(row, 'metrics') and row.metrics.ctr else 0,
                     "conversions": float(row.metrics.conversions) if hasattr(row, 'metrics') else 0,

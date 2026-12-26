@@ -12,6 +12,27 @@ from .utils import micros_to_currency, format_date_range
 
 logger = structlog.get_logger(__name__)
 
+# Rates and averages can't be added up across campaigns. Their total is the
+# average weighted by the metric each one is divided by.
+DENOMINATORS = {
+    "ctr": "impressions",
+    "average_cpc": "clicks",
+    "cost_per_conversion": "conversions",
+    "conversions_from_interactions_rate": "interactions",
+}
+ADDITIVE = {
+    "clicks", "impressions", "interactions", "cost_micros", "conversions", "all_conversions",
+    "conversions_value", "all_conversions_value", "view_through_conversions",
+}
+
+
+def _format_metric(name: str, value: float) -> Any:
+    if name.endswith("_micros") or name in ("average_cpc", "cost_per_conversion"):
+        return micros_to_currency(value)
+    if name in ("ctr", "conversions_from_interactions_rate"):
+        return f"{value:.2%}"
+    return value
+
 
 class ReportingTools:
     """Reporting and analytics tools."""
@@ -36,11 +57,13 @@ class ReportingTools:
             if not metrics:
                 metrics = [
                     "clicks", "impressions", "cost_micros", "conversions",
-                    "ctr", "average_cpc", "conversion_rate", "cost_per_conversion"
+                    "ctr", "average_cpc", "conversions_from_interactions_rate", "cost_per_conversion"
                 ]
                 
-            # Build metrics selection
-            metrics_fields = ", ".join([f"metrics.{m}" for m in metrics])
+            # Build metrics selection, with the denominators the totals need
+            denominators = [DENOMINATORS[m] for m in metrics if m in DENOMINATORS]
+            selected = list(dict.fromkeys([*metrics, *denominators, "cost_micros"]))
+            metrics_fields = ", ".join([f"metrics.{m}" for m in selected])
             
             query = f"""
                 SELECT
@@ -63,7 +86,7 @@ class ReportingTools:
             )
             
             campaigns = []
-            total_metrics = {m: 0 for m in metrics}
+            sums = {m: 0 for m in selected if m in ADDITIVE or m in DENOMINATORS}
             
             for row in response:
                 campaign_data = {
@@ -75,34 +98,24 @@ class ReportingTools:
                 
                 # Process each metric
                 for metric in metrics:
-                    value = getattr(row.metrics, metric)
-                    
-                    # Format currency metrics
-                    if metric.endswith("_micros"):
-                        campaign_data["metrics"][metric.replace("_micros", "")] = micros_to_currency(value)
-                        total_metrics[metric] += value
-                    elif metric in ["ctr", "conversion_rate"]:
-                        campaign_data["metrics"][metric] = f"{value:.2%}"
-                        total_metrics[metric] += value
-                    else:
-                        campaign_data["metrics"][metric] = value
-                        total_metrics[metric] += value
+                    campaign_data["metrics"][metric.replace("_micros", "")] = _format_metric(
+                        metric, getattr(row.metrics, metric)
+                    )
+                for metric in sums:
+                    weight = getattr(row.metrics, DENOMINATORS[metric]) if metric in DENOMINATORS else 1
+                    sums[metric] += getattr(row.metrics, metric) * weight
                         
                 campaigns.append(campaign_data)
                 
             # Format totals
             formatted_totals = {}
-            for metric, value in total_metrics.items():
-                if metric.endswith("_micros"):
-                    formatted_totals[metric.replace("_micros", "")] = micros_to_currency(value)
-                elif metric in ["ctr", "conversion_rate"]:
-                    # Calculate weighted average for rates
-                    if len(campaigns) > 0:
-                        formatted_totals[metric] = f"{value/len(campaigns):.2%}"
-                    else:
-                        formatted_totals[metric] = "0.00%"
-                else:
-                    formatted_totals[metric] = value
+            for metric in metrics:
+                if metric not in sums:
+                    continue  # no correct way to add this one up
+                value = sums[metric]
+                if metric in DENOMINATORS:
+                    value = value / sums[DENOMINATORS[metric]] if sums[DENOMINATORS[metric]] else 0
+                formatted_totals[metric.replace("_micros", "")] = _format_metric(metric, value)
                     
             return {
                 "success": True,
@@ -221,8 +234,7 @@ class ReportingTools:
                     metrics.conversions,
                     metrics.ctr,
                     metrics.average_cpc,
-                    metrics.conversions,
-                    metrics.average_position
+                    metrics.conversions
                 FROM keyword_view
                 WHERE segments.date DURING {date_range}
                     AND ad_group_criterion.type = 'KEYWORD'
@@ -260,7 +272,6 @@ class ReportingTools:
                         "ctr": f"{row.metrics.ctr:.2%}",
                         "average_cpc": micros_to_currency(row.metrics.average_cpc),
                         "conversion_rate": f"{(row.metrics.conversions / row.metrics.clicks * 100):.2f}%" if row.metrics.clicks > 0 else "0.00%",
-                        "average_position": f"{row.metrics.average_position:.1f}" if row.metrics.average_position else "N/A",
                     },
                 })
                 

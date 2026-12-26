@@ -318,8 +318,9 @@ async def create_responsive_search_ad(
     final_urls: List[str],
     path1: Optional[str] = None,
     path2: Optional[str] = None,
+    status: str = "PAUSED",
 ) -> Dict[str, Any]:
-    """Create a responsive search ad.
+    """Create a responsive search ad. It starts paused unless you ask for ENABLED.
 
     Args:
         customer_id: Google Ads customer ID
@@ -329,10 +330,11 @@ async def create_responsive_search_ad(
         final_urls: Landing page URLs
         path1: Display path 1 (optional)
         path2: Display path 2 (optional)
+        status: PAUSED (default) or ENABLED
     """
     tools = _get_tools()
     return await tools["ads"].create_responsive_search_ad(
-        customer_id, ad_group_id, headlines, descriptions, final_urls, path1, path2
+        customer_id, ad_group_id, headlines, descriptions, final_urls, path1, path2, status
     )
 
 

@@ -6,7 +6,7 @@ import structlog
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 
-from .utils import micros_to_currency
+from .utils import micros_to_currency, resource_id
 
 logger = structlog.get_logger(__name__)
 
@@ -80,7 +80,7 @@ class KeywordTools:
             # Extract results
             added_keywords = []
             for i, result in enumerate(response.results):
-                keyword_id = result.resource_name.split("/")[-1]
+                keyword_id = resource_id(result.resource_name)
                 added_keywords.append({
                     "keyword_id": keyword_id,
                     "text": keywords[i]["text"],
@@ -137,6 +137,12 @@ class KeywordTools:
         - Campaign level: add_negative_keywords(customer_id='123', keywords=['free', 'cheap'], campaign_id='456')
         - Ad group level: add_negative_keywords(customer_id='123', keywords=['trial'], ad_group_id='789')
         """
+        if bool(campaign_id) == bool(ad_group_id):
+            return {
+                "success": False,
+                "error": "Give campaign_id or ad_group_id, and not both",
+                "error_type": "ValidationError"
+            }
         try:
             client = self.auth_manager.get_client(customer_id)
             
@@ -170,7 +176,7 @@ class KeywordTools:
                 level = "campaign"
                 level_id = campaign_id
                 
-            elif ad_group_id:
+            else:
                 # Ad group-level negative keywords
                 ad_group_criterion_service = client.get_service("AdGroupCriterionService")
                 operations = []
@@ -199,18 +205,11 @@ class KeywordTools:
                 
                 level = "ad_group"
                 level_id = ad_group_id
-                
-            else:
-                return {
-                    "success": False,
-                    "error": "Must specify either campaign_id or ad_group_id",
-                    "error_type": "ValidationError"
-                }
             
             # Extract results
             added_negatives = []
             for i, result in enumerate(response.results):
-                negative_id = result.resource_name.split("/")[-1]
+                negative_id = resource_id(result.resource_name)
                 added_negatives.append({
                     "negative_keyword_id": negative_id,
                     "text": keywords[i],

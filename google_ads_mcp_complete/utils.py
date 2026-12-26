@@ -6,6 +6,11 @@ from decimal import Decimal
 import re
 
 
+def resource_id(resource_name: str) -> str:
+    """Return the object's own ID: "customers/1/adGroupAds/2~3" gives "3"."""
+    return resource_name.split("/")[-1].split("~")[-1]
+
+
 def micros_to_currency(micros: int) -> float:
     """Convert micros to currency amount.
     

@@ -302,7 +302,7 @@ LIMIT [number]
 - metrics.cost_micros (cost in micros, divide by 1,000,000)
 - metrics.ctr (click-through rate)
 - metrics.average_cpc (average cost per click)
-- metrics.conversions, metrics.conversion_rate
+- metrics.conversions, metrics.conversions_from_interactions_rate
 
 ### Segments
 - segments.date (for daily data)
