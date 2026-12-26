@@ -90,9 +90,9 @@ class CampaignTools:
                 
             # Set dates
             if start_date:
-                campaign.start_date = parse_date(start_date).strftime("%Y%m%d")
+                campaign.start_date_time = parse_date(start_date).strftime("%Y-%m-%d 00:00:00")
             if end_date:
-                campaign.end_date = parse_date(end_date).strftime("%Y%m%d")
+                campaign.end_date_time = parse_date(end_date).strftime("%Y-%m-%d 23:59:59")
                 
             # Set network settings for Search campaigns
             if campaign_type.upper() == "SEARCH":
@@ -263,12 +263,12 @@ class CampaignTools:
                 update_mask.append("status")
                 
             if start_date is not None:
-                campaign.start_date = parse_date(start_date).strftime("%Y%m%d")
-                update_mask.append("start_date")
+                campaign.start_date_time = parse_date(start_date).strftime("%Y-%m-%d 00:00:00")
+                update_mask.append("start_date_time")
                 
             if end_date is not None:
-                campaign.end_date = parse_date(end_date).strftime("%Y%m%d")
-                update_mask.append("end_date")
+                campaign.end_date_time = parse_date(end_date).strftime("%Y-%m-%d 23:59:59")
+                update_mask.append("end_date_time")
                 
             if bidding_strategy is not None:
                 campaign.bidding_strategy = bidding_strategy
@@ -386,8 +386,8 @@ class CampaignTools:
                     campaign_budget.amount_micros,
                     campaign_budget.delivery_method,
                     campaign.bidding_strategy_type,
-                    campaign.start_date,
-                    campaign.end_date,
+                    campaign.start_date_time,
+                    campaign.end_date_time,
                     campaign.network_settings.target_google_search,
                     campaign.network_settings.target_search_network,
                     campaign.network_settings.target_partner_search_network,
@@ -424,8 +424,8 @@ class CampaignTools:
                         },
                         "bidding_strategy": row.campaign.bidding_strategy_type.name,
                         "dates": {
-                            "start": row.campaign.start_date,
-                            "end": row.campaign.end_date,
+                            "start": row.campaign.start_date_time[:10],
+                            "end": row.campaign.end_date_time[:10],
                         },
                         "network_settings": {
                             "google_search": row.campaign.network_settings.target_google_search,

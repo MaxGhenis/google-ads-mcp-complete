@@ -22,14 +22,30 @@ logger = structlog.get_logger(__name__)
 T = TypeVar("T")
 
 
+def _trigger_text(trigger: Any) -> Optional[str]:
+    """The value that caused the error, as text (a protobuf Value can't become JSON)."""
+    for name in ("string_value", "int64_value", "double_value", "float_value", "boolean_value"):
+        if trigger is not None and name in trigger:
+            return str(getattr(trigger, name))
+    return None
+
+
+def _location_text(location: Any) -> Optional[str]:
+    """The path to the field that caused the error, such as operations[0].create.name."""
+    parts = []
+    for element in getattr(location, "field_path_elements", None) or []:
+        parts.append(f"{element.field_name}[{element.index}]" if "index" in element else element.field_name)
+    return ".".join(parts) or None
+
+
 class GoogleAdsError:
     """Structured representation of a Google Ads API error."""
     
     def __init__(self, error: Any):
         self.error_code = error.error_code
         self.message = error.message
-        self.trigger = getattr(error, "trigger", None)
-        self.location = getattr(error, "location", None)
+        self.trigger = _trigger_text(getattr(error, "trigger", None))
+        self.location = _location_text(getattr(error, "location", None))
         self.details = getattr(error, "details", None)
         
     def is_retryable(self) -> bool:
@@ -55,7 +71,7 @@ class GoogleAdsError:
             if not attr.startswith("_"):
                 value = getattr(self.error_code, attr)
                 if value and value != "UNSPECIFIED":
-                    return f"{attr}.{value}"
+                    return f"{attr}.{getattr(value, 'name', value)}"
         return "UNKNOWN_ERROR"
         
     def get_documentation_url(self) -> Optional[str]:

@@ -56,7 +56,6 @@ class GoogleAdsAuthManager:
             "GOOGLE_ADS_LINKED_CUSTOMER_ID": "linked_customer_id",
             "GOOGLE_ADS_SERVICE_ACCOUNT_PATH": "service_account_path",
             "GOOGLE_ADS_IMPERSONATED_EMAIL": "impersonated_email",
-            "GOOGLE_ADS_USE_PROTO_PLUS": "use_proto_plus",
         }
         
         for env_key, config_key in env_mapping.items():
@@ -153,7 +152,6 @@ class GoogleAdsAuthManager:
             # Build configuration for GoogleAdsClient
             client_config = {
                 "developer_token": self.config["developer_token"],
-                "use_proto_plus": self.config.get("use_proto_plus", True),
             }
             
             # Add customer IDs
@@ -171,7 +169,7 @@ class GoogleAdsAuthManager:
                 developer_token=client_config["developer_token"],
                 login_customer_id=client_config.get("login_customer_id"),
                 linked_customer_id=client_config.get("linked_customer_id"),
-                use_proto_plus=client_config["use_proto_plus"],
+                use_proto_plus=True,  # the tools read proto-plus messages
             )
             
             # Cache the client

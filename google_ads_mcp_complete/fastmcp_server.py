@@ -1,10 +1,17 @@
 """FastMCP-based server for Google Ads API - wraps existing tools."""
 
 import os
+import sys
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
+import structlog
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+
+# stdout carries the MCP JSON-RPC protocol; structlog must write to stderr or
+# log lines (auth, tool activity) corrupt protocol messages.
+structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
 
 from .auth import GoogleAdsAuthManager
 from .error_handler import ErrorHandler
@@ -14,8 +21,31 @@ from .tools_ad_groups import AdGroupTools
 from .tools_ads import AdTools
 from .tools_reporting import ReportingTools
 
+
+class StrictFastMCP(FastMCP):
+    """Refuses arguments FastMCP would drop, so a misspelled one can't change the wrong thing.
+
+    FastMCP ignores names a tool doesn't have, and reads the text "null" as
+    "not given" for an optional argument. Either way a call would run without
+    something it asked for. A required text, such as a name, can still be "null".
+    """
+
+    async def call_tool(self, name, arguments):
+        tool = self._tool_manager.get_tool(name)
+        if tool:
+            known = tool.parameters["properties"]
+            unknown = sorted(set(arguments) - set(known))
+            if unknown:
+                raise ToolError(f"{name} has no {', '.join(unknown)}; it takes {', '.join(known)}. Nothing was run")
+            read = tool.fn_metadata.pre_parse_json(arguments)
+            null = sorted(k for k, v in arguments.items() if v is not None and read[k] is None)
+            if null:
+                raise ToolError(f'{", ".join(null)} can\'t be the text "null"; leave it out instead. Nothing was run')
+        return await super().call_tool(name, arguments)
+
+
 # Initialize FastMCP server
-mcp = FastMCP(
+mcp = StrictFastMCP(
     "google-ads-complete",
     instructions="""Google Ads MCP Server with COMPLETE read AND write capabilities.
 
@@ -117,6 +147,7 @@ async def add_negative_keywords(
     keywords: List[str],
     campaign_id: Optional[str] = None,
     ad_group_id: Optional[str] = None,
+    match_type: str = "BROAD",
 ) -> Dict[str, Any]:
     """Add negative keywords at campaign or ad group level.
 
@@ -125,13 +156,31 @@ async def add_negative_keywords(
         keywords: List of keyword strings to add as negatives
         campaign_id: Campaign ID (for campaign-level negatives)
         ad_group_id: Ad group ID (for ad group-level negatives)
+        match_type: BROAD (blocks the words in any order), PHRASE or EXACT
 
     Note: Provide either campaign_id OR ad_group_id, not both.
     """
     tools = _get_tools()
     return await tools["keywords"].add_negative_keywords(
-        customer_id, keywords, campaign_id, ad_group_id
+        customer_id, keywords, campaign_id, ad_group_id, match_type
     )
+
+
+@mcp.tool()
+async def pause_keyword(
+    customer_id: str,
+    ad_group_id: str,
+    keyword_id: str,
+) -> Dict[str, Any]:
+    """Pause one keyword in an ad group.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Ad group that holds the keyword
+        keyword_id: Criterion ID of the keyword (ad_group_criterion.criterion_id)
+    """
+    tools = _get_tools()
+    return await tools["keywords"].pause_keyword(customer_id, ad_group_id, keyword_id)
 
 
 @mcp.tool()
@@ -189,7 +238,7 @@ async def get_campaign_performance(
 ) -> Dict[str, Any]:
     """Get campaign performance metrics."""
     tools = _get_tools()
-    return await tools["campaigns"].get_campaign_performance(
+    return await tools["reporting"].get_campaign_performance(
         customer_id, campaign_id, date_range
     )
 
@@ -205,7 +254,7 @@ async def pause_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
 async def enable_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
     """Enable/resume a paused campaign."""
     tools = _get_tools()
-    return await tools["campaigns"].enable_campaign(customer_id, campaign_id)
+    return await tools["campaigns"].resume_campaign(customer_id, campaign_id)
 
 
 # =============================================================================
@@ -247,14 +296,135 @@ async def create_ad_group(
 async def pause_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
     """Pause an ad group."""
     tools = _get_tools()
-    return await tools["ad_groups"].pause_ad_group(customer_id, ad_group_id)
+    return await tools["ad_groups"].update_ad_group(
+        customer_id, ad_group_id, status="PAUSED"
+    )
 
 
 @mcp.tool()
 async def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
     """Enable an ad group."""
     tools = _get_tools()
-    return await tools["ad_groups"].enable_ad_group(customer_id, ad_group_id)
+    return await tools["ad_groups"].update_ad_group(
+        customer_id, ad_group_id, status="ENABLED"
+    )
+
+
+# =============================================================================
+# AD TOOLS
+# =============================================================================
+
+@mcp.tool()
+async def list_ads(
+    customer_id: str,
+    ad_group_id: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List ads with headlines, descriptions, final URLs, and statuses.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Filter by ad group (optional)
+        campaign_id: Filter by campaign (optional)
+        status: Filter by ad status: ENABLED, PAUSED, or REMOVED (optional)
+    """
+    tools = _get_tools()
+    return await tools["ads"].list_ads(customer_id, ad_group_id, campaign_id, status)
+
+
+@mcp.tool()
+async def create_responsive_search_ad(
+    customer_id: str,
+    ad_group_id: str,
+    headlines: List[str],
+    descriptions: List[str],
+    final_urls: List[str],
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
+    status: str = "PAUSED",
+) -> Dict[str, Any]:
+    """Create a responsive search ad. It starts paused unless you ask for ENABLED.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Target ad group ID
+        headlines: 3-15 headlines (30 chars max each)
+        descriptions: 2-4 descriptions (90 chars max each)
+        final_urls: Landing page URLs
+        path1: Display path 1 (optional)
+        path2: Display path 2 (optional)
+        status: PAUSED (default) or ENABLED
+    """
+    tools = _get_tools()
+    return await tools["ads"].create_responsive_search_ad(
+        customer_id, ad_group_id, headlines, descriptions, final_urls, path1, path2, status
+    )
+
+
+@mcp.tool()
+async def update_ad(
+    customer_id: str,
+    ad_group_id: str,
+    ad_id: str,
+    headlines: Optional[List[str]] = None,
+    descriptions: Optional[List[str]] = None,
+    final_urls: Optional[List[str]] = None,
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Update an existing ad's content, final URLs, or status.
+
+    Only the provided fields change. Content and URL changes trigger ad
+    re-review by Google.
+
+    Args:
+        customer_id: Google Ads customer ID
+        ad_group_id: Parent ad group ID
+        ad_id: Ad ID to update
+        headlines: The full new list of 3-15 headlines. Kept text keeps its pin
+        descriptions: The full new list of 2-4 descriptions. Kept text keeps its pin
+        final_urls: Replacement landing page URLs
+        path1: Display path 1
+        path2: Display path 2
+        status: ENABLED or PAUSED
+    """
+    tools = _get_tools()
+    return await tools["ads"].update_ad(
+        customer_id,
+        ad_group_id,
+        ad_id,
+        headlines,
+        descriptions,
+        final_urls,
+        path1,
+        path2,
+        status,
+    )
+
+
+@mcp.tool()
+async def pause_asset_link(
+    customer_id: str,
+    level: str,
+    asset_id: str,
+    field_type: str,
+    parent_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Stop one sitelink, callout or other asset from showing at one level.
+
+    Args:
+        customer_id: Google Ads customer ID
+        level: "campaign", "ad_group" or "customer" (the whole account)
+        asset_id: Asset ID
+        field_type: SITELINK, CALLOUT, STRUCTURED_SNIPPET, ...
+        parent_id: Campaign or ad group ID; leave out for "customer"
+    """
+    tools = _get_tools()
+    return await tools["ads"].pause_asset_link(
+        customer_id, level, asset_id, field_type, parent_id
+    )
 
 
 # =============================================================================
@@ -276,7 +446,7 @@ async def execute_gaql(
     - Geography: SELECT geographic_view.country_criterion_id, metrics.cost_micros FROM geographic_view
     """
     tools = _get_tools()
-    return await tools["reporting"].execute_query(customer_id, query)
+    return await tools["reporting"].run_gaql_query(customer_id, query)
 
 
 @mcp.tool()
@@ -286,7 +456,12 @@ async def get_account_overview(
 ) -> Dict[str, Any]:
     """Get high-level account performance overview."""
     tools = _get_tools()
-    return await tools["reporting"].get_account_overview(customer_id, date_range)
+    return await tools["reporting"].run_gaql_query(
+        customer_id,
+        "SELECT customer.id, customer.descriptive_name, metrics.impressions, "
+        "metrics.clicks, metrics.cost_micros, metrics.ctr, metrics.conversions "
+        f"FROM customer WHERE segments.date DURING {date_range}",
+    )
 
 
 def main():

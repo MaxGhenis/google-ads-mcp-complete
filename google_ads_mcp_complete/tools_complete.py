@@ -253,7 +253,6 @@ class GoogleAdsTools:
                 "parameters": {
                     "customer_id": {"type": "string", "required": True},
                     "campaign_id": {"type": "string"},
-                    "status": {"type": "string"},
                 },
             },
         }
@@ -272,6 +271,7 @@ class GoogleAdsTools:
                     "final_urls": {"type": "array", "required": True},
                     "path1": {"type": "string"},
                     "path2": {"type": "string"},
+                    "status": {"type": "string"},
                 },
             },
             "create_expanded_text_ad": {
@@ -475,6 +475,7 @@ class GoogleAdsTools:
                     "keywords": {"type": "array", "required": True, "description": "Array of negative keyword strings, e.g. ['free', 'cheap', 'demo']"},
                     "campaign_id": {"type": "string", "description": "For campaign-level negative keywords"},
                     "ad_group_id": {"type": "string", "description": "For ad group-level negative keywords"},
+                    "match_type": {"type": "string", "description": "BROAD (default), PHRASE or EXACT, for every keyword in the call"},
                 },
             },
             "list_keywords": {
