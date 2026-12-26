@@ -1,5 +1,6 @@
 """Reporting and analytics tools for Google Ads API v20."""
 
+import re
 from typing import Any, Dict, List, Optional
 from datetime import datetime, date, timedelta
 import structlog
@@ -12,18 +13,27 @@ from .utils import micros_to_currency, format_date_range
 
 logger = structlog.get_logger(__name__)
 
-# Rates and averages can't be added up across campaigns. Their total is the
-# average weighted by the metric each one is divided by.
-DENOMINATORS = {
-    "ctr": "impressions",
-    "average_cpc": "clicks",
-    "cost_per_conversion": "conversions",
-    "conversions_from_interactions_rate": "interactions",
+# How to total a rate or average across campaigns: total the first part, then
+# divide by the total of the second.
+RATIOS = {
+    "ctr": ("clicks", "impressions"),
+    "average_cpc": ("cost_micros", "clicks"),
+    "cost_per_conversion": ("cost_micros", "conversions"),
 }
-ADDITIVE = {
-    "clicks", "impressions", "interactions", "cost_micros", "conversions", "all_conversions",
-    "conversions_value", "all_conversions_value", "view_through_conversions",
-}
+# Google gives no numerator for this one, so weight it by its denominator.
+WEIGHTED = {"conversions_from_interactions_rate": "interactions"}
+
+# Counts and amounts that add up across campaigns.
+COUNTS = re.compile(
+    r"(?!.*(average|unique|lift|incremental|_per_|relative))"
+    r"(\w+_)?("
+    r"(clicks|impressions|interactions|engagements|queries|views|conversions|installs|calls|chats"
+    r"|forwards|saves|orders|units_sold|likes|shares|comments|conversions_value)(_by_conversion_date)?"
+    r"|conversions_from_(click_to_call|directions|menu|order|other_engagement|store_visit|store_website"
+    r"|location_asset_\w+)"
+    r"|(cost|revenue|gross_profit|cost_of_goods_sold|conversions_value)_micros"
+    r")"
+)
 
 
 def _format_metric(name: str, value: float) -> Any:
@@ -60,9 +70,10 @@ class ReportingTools:
                     "ctr", "average_cpc", "conversions_from_interactions_rate", "cost_per_conversion"
                 ]
                 
-            # Build metrics selection, with the denominators the totals need
-            denominators = [DENOMINATORS[m] for m in metrics if m in DENOMINATORS]
-            selected = list(dict.fromkeys([*metrics, *denominators, "cost_micros"]))
+            # Build metrics selection, with the parts the totals need
+            parts = [part for m in metrics for part in RATIOS.get(m, ())]
+            parts += [WEIGHTED[m] for m in metrics if m in WEIGHTED]
+            selected = list(dict.fromkeys([*metrics, *parts, "cost_micros"]))
             metrics_fields = ", ".join([f"metrics.{m}" for m in selected])
             
             query = f"""
@@ -86,7 +97,7 @@ class ReportingTools:
             )
             
             campaigns = []
-            sums = {m: 0 for m in selected if m in ADDITIVE or m in DENOMINATORS}
+            sums = {m: 0 for m in selected if m in WEIGHTED or COUNTS.fullmatch(m)}
             
             for row in response:
                 campaign_data = {
@@ -102,19 +113,23 @@ class ReportingTools:
                         metric, getattr(row.metrics, metric)
                     )
                 for metric in sums:
-                    weight = getattr(row.metrics, DENOMINATORS[metric]) if metric in DENOMINATORS else 1
+                    weight = getattr(row.metrics, WEIGHTED[metric]) if metric in WEIGHTED else 1
                     sums[metric] += getattr(row.metrics, metric) * weight
                         
                 campaigns.append(campaign_data)
                 
             # Format totals
             formatted_totals = {}
+            not_totaled = []
             for metric in metrics:
-                if metric not in sums:
-                    continue  # no correct way to add this one up
-                value = sums[metric]
-                if metric in DENOMINATORS:
-                    value = value / sums[DENOMINATORS[metric]] if sums[DENOMINATORS[metric]] else 0
+                if metric in RATIOS or metric in WEIGHTED:
+                    top, bottom = RATIOS.get(metric) or (metric, WEIGHTED[metric])
+                    value = sums[top] / sums[bottom] if sums[bottom] else 0
+                elif metric in sums:
+                    value = sums[metric]
+                else:
+                    not_totaled.append(metric)
+                    continue
                 formatted_totals[metric.replace("_micros", "")] = _format_metric(metric, value)
                     
             return {
@@ -122,6 +137,7 @@ class ReportingTools:
                 "date_range": date_range,
                 "campaigns": campaigns,
                 "total_metrics": formatted_totals,
+                "not_totaled": not_totaled,
                 "count": len(campaigns),
             }
             

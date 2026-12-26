@@ -359,8 +359,8 @@ async def update_ad(
         customer_id: Google Ads customer ID
         ad_group_id: Parent ad group ID
         ad_id: Ad ID to update
-        headlines: Replacement headlines for responsive search ads (max 15)
-        descriptions: Replacement descriptions (max 4)
+        headlines: The full new list of 3-15 headlines. Kept text keeps its pin
+        descriptions: The full new list of 2-4 descriptions. Kept text keeps its pin
         final_urls: Replacement landing page URLs
         path1: Display path 1
         path2: Display path 2

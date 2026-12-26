@@ -1,5 +1,6 @@
 """Check every tool's route, and the exact request each write tool builds. Nothing is sent."""
 
+import ast
 import importlib
 import inspect
 import json
@@ -133,6 +134,7 @@ async def test_add_keywords_and_negatives(sent):
         ("c d", "EXACT"),
     ]
     assert not any(o.create.negative for o in added)
+    assert {o.create.ad_group for o in [*added, negative]} == {f"customers/{CUSTOMER}/adGroups/{GROUP}"}
     assert method == "mutate_ad_group_criteria"
     assert negative.create.negative and negative.create.keyword.text == "e f"
     assert negative.create.keyword.match_type.name == "BROAD"
@@ -147,6 +149,7 @@ async def test_create_ad_and_pause_ad(sent):
     assert created["success"] and paused["success"], (created, paused)
     (_, [new]), (method, [old]) = sent
     ad = new.create.ad
+    assert new.create.ad_group == f"customers/{CUSTOMER}/adGroups/{GROUP}"
     assert [h.text for h in ad.responsive_search_ad.headlines] == ["h1", "h2", "h3"]
     assert [d.text for d in ad.responsive_search_ad.descriptions] == ["d1", "d2"]
     assert list(ad.final_urls) == ["https://example.com/"]
@@ -236,10 +239,17 @@ async def test_new_ids_work_in_the_next_call(sent):
     assert sent[-1][1][0].update.resource_name == f"customers/{CUSTOMER}/adGroupAds/{GROUP}~90"
 
 
+def live_ad(headlines=(), descriptions=()):
+    """An ad as Google returns it: texts with the position each is pinned to, or None."""
+    texts = lambda pairs: [{"text": t, "pinned_field": p or 0} for t, p in pairs]  # noqa: E731
+    return GoogleAdsRow(ad_group_ad={"ad": {"id": int(ITEM), "responsive_search_ad": {
+        "headlines": texts(headlines), "descriptions": texts(descriptions)}}})
+
+
 @pytest.mark.asyncio
 async def test_text_and_status_go_to_google_as_one_request(google):
-    google.rows = [object()]
-    result = await server.update_ad(CUSTOMER, GROUP, ITEM, headlines=["new"], final_urls=URLS, status="PAUSED")
+    google.rows = [live_ad()]
+    result = await server.update_ad(CUSTOMER, GROUP, ITEM, headlines=WORDS[0], final_urls=URLS, status="PAUSED")
     assert result["success"], result
     [(method, [status, text])] = google.sent
     assert method == "mutate"
@@ -247,30 +257,84 @@ async def test_text_and_status_go_to_google_as_one_request(google):
     assert status.ad_group_ad_operation.update.resource_name == f"customers/{CUSTOMER}/adGroupAds/{GROUP}~{ITEM}"
     assert list(status.ad_group_ad_operation.update_mask.paths) == ["status"]
     assert text.ad_operation.update.resource_name == f"customers/{CUSTOMER}/ads/{ITEM}"
-    assert [h.text for h in text.ad_operation.update.responsive_search_ad.headlines] == ["new"]
+    assert [h.text for h in text.ad_operation.update.responsive_search_ad.headlines] == WORDS[0]
+    assert list(text.ad_operation.update.final_urls) == URLS
     assert list(text.ad_operation.update_mask.paths) == ["responsive_search_ad.headlines", "final_urls"]
     assert len(result["resource_names"]) == 2 and all(result["resource_names"])
 
 
 @pytest.mark.asyncio
 async def test_text_only_changes_name_just_those_fields(google):
-    google.rows = [object()]
-    assert (await server.update_ad(CUSTOMER, GROUP, ITEM, descriptions=["d"], path1=""))["success"]
+    google.rows = [live_ad()]
+    result = await server.update_ad(CUSTOMER, GROUP, ITEM, descriptions=WORDS[1], path1="", path2="b")
+    assert result["success"], result
     [(method, [op])] = google.sent
     assert method == "mutate_ads"
-    assert list(op.update_mask.paths) == ["responsive_search_ad.descriptions", "responsive_search_ad.path1"]
+    assert op.update.resource_name == f"customers/{CUSTOMER}/ads/{ITEM}"
+    assert [d.text for d in op.update.responsive_search_ad.descriptions] == WORDS[1]
+    assert op.update.responsive_search_ad.path2 == "b"
+    assert list(op.update_mask.paths) == [
+        "responsive_search_ad.descriptions", "responsive_search_ad.path1", "responsive_search_ad.path2",
+    ]
     assert f"ad_group.id = {GROUP} " in google.queries[0] and google.queries[0].endswith(f"ad.id = {ITEM}")
 
 
 @pytest.mark.asyncio
+async def test_kept_text_keeps_its_pin_and_lost_pins_are_reported(google):
+    google.rows = [live_ad([("h1", "HEADLINE_1"), ("old", "HEADLINE_2"), ("h2", None)], [("d2", "DESCRIPTION_1")])]
+    result = await server.update_ad(CUSTOMER, GROUP, ITEM, headlines=WORDS[0], descriptions=WORDS[1])
+    [(_, [op])] = google.sent
+    ad = op.update.responsive_search_ad
+    assert [(h.text, h.pinned_field.name) for h in ad.headlines] == [
+        ("h1", "HEADLINE_1"), ("h2", "UNSPECIFIED"), ("h3", "UNSPECIFIED"),
+    ]
+    assert [(d.text, d.pinned_field.name) for d in ad.descriptions] == [("d1", "UNSPECIFIED"), ("d2", "DESCRIPTION_1")]
+    assert result["dropped_pins"] == [{"text": "old", "position": "HEADLINE_2"}]
+
+
+@pytest.mark.asyncio
 async def test_text_change_refuses_an_ad_from_another_ad_group(google):
-    result = await server.update_ad(CUSTOMER, GROUP, ITEM, headlines=["new"], status="ENABLED")
+    result = await server.update_ad(CUSTOMER, GROUP, ITEM, headlines=WORDS[0], status="ENABLED")
     assert not result["success"] and "not in ad group" in result["error"]
     assert google.sent == []
 
 
+BAD_CONTENT = [
+    {"headlines": []}, {"headlines": ["a", "b"]}, {"headlines": ["a", "b", " "]}, {"headlines": ["a"] * 16},
+    {"descriptions": []}, {"descriptions": ["a"]}, {"descriptions": ["a"] * 5}, {"final_urls": []}, {"final_urls": [""]},
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("where", [{}, {"campaign_id": CAMPAIGN, "ad_group_id": GROUP}])
+@pytest.mark.parametrize("bad", BAD_CONTENT)
+async def test_unusable_content_changes_nothing(google, bad):
+    google.rows = [live_ad()]
+    assert not (await server.update_ad(CUSTOMER, GROUP, ITEM, status="ENABLED", **bad))["success"]
+    new = dict(zip(("headlines", "descriptions", "final_urls"), WORDS)) | bad
+    assert not (await server.create_responsive_search_ad(CUSTOMER, GROUP, **new))["success"]
+    assert google.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{}, {"status": ""}, {"status": "", "final_urls": URLS}, {"status": "REMOVED"}])
+async def test_an_update_without_a_usable_change_is_refused(google, change):
+    google.rows = [live_ad()]
+    assert not (await server.update_ad(CUSTOMER, GROUP, ITEM, **change))["success"]
+    assert google.sent == []
+
+
+@pytest.mark.asyncio
+async def test_pausing_an_ad_still_returns_its_resource_name(sent):
+    result = await server._get_tools()["ads"].pause_ad(CUSTOMER, GROUP, ITEM)
+    assert result["resource_name"] == result["resource_names"][0]
+    assert sent[0][1][0].update.resource_name == f"customers/{CUSTOMER}/adGroupAds/{GROUP}~{ITEM}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", [
+    {}, {"campaign_id": CAMPAIGN, "ad_group_id": GROUP}, {"campaign_id": CAMPAIGN, "ad_group_id": ""},
+    {"campaign_id": "", "ad_group_id": GROUP}, {"campaign_id": " "}, {"ad_group_id": ""},
+])
 async def test_blocked_words_need_exactly_one_place(sent, where):
     result = await server.add_negative_keywords(CUSTOMER, ["x"], **where)
     assert not result["success"]
@@ -312,46 +376,97 @@ async def test_new_campaign_dates_use_v26_fields(google):
     assert campaign.end_date_time == "2027-02-03 23:59:59"
 
 
-@pytest.mark.asyncio
-async def test_campaign_totals_are_weighted(google):
-    def row(clicks, impressions, cost, conversions):
-        return GoogleAdsRow(campaign={"id": 1, "name": "c"}, metrics={
-            "clicks": clicks, "impressions": impressions, "interactions": clicks, "cost_micros": cost,
-            "conversions": conversions, "ctr": clicks / impressions, "average_cpc": cost / clicks,
-            "cost_per_conversion": cost / conversions if conversions else 0,
-            "conversions_from_interactions_rate": conversions / clicks,
-        })
+def campaign_row(clicks, impressions, cost, conversions, **more):
+    return GoogleAdsRow(campaign={"id": 1, "name": "c"}, metrics={
+        "clicks": clicks, "impressions": impressions, "interactions": clicks, "cost_micros": cost,
+        "conversions": conversions, "ctr": clicks / impressions, "average_cpc": cost / clicks,
+        "cost_per_conversion": cost / conversions if conversions else 0,
+        "conversions_from_interactions_rate": conversions / clicks, **more,
+    })
 
-    google.rows = [row(10, 100, 20_000_000, 5), row(10, 900, 10_000_000, 0)]
+
+@pytest.mark.asyncio
+async def test_campaign_totals_of_rates_use_the_whole_account(google):
+    google.rows = [campaign_row(10, 100, 20_000_000, 5), campaign_row(30, 900, 10_000_000, 0)]
     result = await server.get_campaign_performance(CUSTOMER)
     assert result["success"], result
+    # $30 for 5 conversions is $6 each, including the campaign that had none.
     assert result["total_metrics"] == {
-        "clicks": 20, "impressions": 1000, "cost": 30.0, "conversions": 5.0, "ctr": "2.00%",
-        "average_cpc": pytest.approx(1.5), "conversions_from_interactions_rate": "25.00%",
-        "cost_per_conversion": pytest.approx(4.0),
+        "clicks": 40, "impressions": 1000, "cost": 30.0, "conversions": 5.0, "ctr": "4.00%",
+        "average_cpc": pytest.approx(0.75), "conversions_from_interactions_rate": "12.50%",
+        "cost_per_conversion": pytest.approx(6.0),
     }
+    assert result["not_totaled"] == []
 
 
-def _exists(path):
-    message = GoogleAdsRow.pb(GoogleAdsRow()).DESCRIPTOR
-    for part in path.split("."):
-        field = message and (message.fields_by_name.get(part) or message.fields_by_name.get(f"{part}_"))
-        if not field:
-            return False
-        message = field.message_type
-    return True
+@pytest.mark.asyncio
+async def test_other_counts_are_totaled_and_the_rest_named(google):
+    google.rows = [
+        campaign_row(1, 1, 1, 1, engagements=5, invalid_clicks=4, unique_users=3, search_impression_share=0.5),
+        campaign_row(1, 1, 1, 1, engagements=6, invalid_clicks=7, unique_users=3, search_impression_share=0.7),
+    ]
+    asked = ["engagements", "invalid_clicks", "unique_users", "search_impression_share"]
+    result = await server._get_tools()["reporting"].get_campaign_performance(CUSTOMER, metrics=asked)
+    assert result["success"], result
+    assert result["total_metrics"] == {"engagements": 11, "invalid_clicks": 11}
+    assert result["not_totaled"] == ["unique_users", "search_impression_share"]
+    assert result["campaigns"][1]["metrics"]["search_impression_share"] == 0.7
 
 
-def test_every_field_named_in_the_code_exists_in_v26():
-    roots = {f.name for f in GoogleAdsRow.pb(GoogleAdsRow()).DESCRIPTOR.fields} - {"customer", "campaign"}
+def test_the_client_always_uses_proto_plus(monkeypatch):
+    from google_ads_mcp_complete import auth
+
+    made = {}
+    monkeypatch.setattr(auth, "GoogleAdsClient", lambda **options: made.update(options))
+    manager = auth.GoogleAdsAuthManager.__new__(auth.GoogleAdsAuthManager)
+    manager.config, manager._client_cache = {"developer_token": "x", "use_proto_plus": False}, {}
+    monkeypatch.setattr(manager, "_get_oauth_credentials", lambda: None)
+    manager.get_client(CUSTOMER)
+    assert made["use_proto_plus"] is True
+
+
+ROOT = GoogleAdsRow.pb(GoogleAdsRow()).DESCRIPTOR
+
+
+def _missing(parts):
+    """The first part of a field path that v26 doesn't have, or None. Stops at a plain value."""
+    message = ROOT
+    for part in parts:
+        if message is None:
+            return None
+        field = message.fields_by_name.get(part) or message.fields_by_name.get(f"{part}_")
+        if field is None:
+            return part
+        message = None if field.is_repeated else field.message_type
+    return None
+
+
+def _named_in(tree):
+    """Every field path in the text (queries, help) and in code that reads a result row."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for path in re.findall(r"(?<![\w./])[a-z_]+(?:\.[a-z_][a-z_0-9]*)+", node.value):
+                if path.split(".")[0] in ROOT.fields_by_name:
+                    yield path.split(".")
+        elif isinstance(node, ast.Attribute):
+            parts, value = [node.attr], node.value
+            while isinstance(value, ast.Attribute):
+                parts.insert(0, value.attr)
+                value = value.value
+            if isinstance(value, ast.Name) and value.id == "row" and parts[0] in ROOT.fields_by_name:
+                yield parts
+
+
+def test_fields_named_in_queries_help_and_row_reads_exist_in_v26():
+    from google_ads_mcp_complete.tools_reporting import RATIOS, WEIGHTED
+
     unknown, seen = [], 0
     for file in sorted(Path(server.__file__).parent.glob("*.py")):
-        for query in re.findall(r"\bSELECT\b.*?(?:\"\"\"|\"\n)", file.read_text(), re.S):
-            for path in re.findall(r"\b[a-z_]+(?:\.[a-z_0-9]+)+\b", query):
-                if path.split(".")[0] in roots | {"customer", "campaign"}:
-                    seen += 1
-                    unknown += [] if _exists(path) else [(file.name, path)]
-    from google_ads_mcp_complete.tools_reporting import ADDITIVE, DENOMINATORS
-    unknown += [m for m in ADDITIVE | set(DENOMINATORS) if not _exists(f"metrics.{m}")]
-    assert seen > 200
+        for parts in _named_in(ast.parse(file.read_text())):
+            seen += 1
+            if _missing(parts):
+                unknown.append((file.name, ".".join(parts)))
+    names = {*RATIOS, *WEIGHTED, *WEIGHTED.values(), *(part for pair in RATIOS.values() for part in pair)}
+    unknown += [name for name in names if _missing(["metrics", name])]
+    assert seen > 500
     assert unknown == []

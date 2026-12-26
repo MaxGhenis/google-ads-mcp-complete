@@ -12,6 +12,21 @@ from .utils import resource_id
 logger = structlog.get_logger(__name__)
 
 
+def _content_error(headlines, descriptions, final_urls) -> Optional[str]:
+    """Say what is wrong with the ad content given, or return None. None means not given."""
+    limits = {
+        "headlines": (headlines, 3, 15),
+        "descriptions": (descriptions, 2, 4),
+        "final_urls": (final_urls, 1, 20),
+    }
+    for name, (values, low, high) in limits.items():
+        if values is None:
+            continue
+        if not low <= len(values) <= high or not all(v.strip() for v in values):
+            return f"Give {low} to {high} {name}, none of them blank (got {values}); nothing changed"
+    return None
+
+
 class AdTools:
     """Ad management tools."""
     
@@ -68,6 +83,8 @@ class AdTools:
                 "success": False,
                 "error": f"Unsupported status: {status} (use ENABLED or PAUSED)",
             }
+        if error := _content_error(headlines, descriptions, final_urls):
+            return {"success": False, "error": error}
         try:
             client = self.auth_manager.get_client(customer_id)
             ad_group_ad_service = client.get_service("AdGroupAdService")
@@ -88,15 +105,13 @@ class AdTools:
             ad_group_ad.ad.type_ = client.enums.AdTypeEnum.RESPONSIVE_SEARCH_AD
             responsive_search_ad_info = ad_group_ad.ad.responsive_search_ad
             
-            # Add headlines (max 15, min 3)
-            headlines = headlines[:15]  # Limit to API max
+            # Add headlines
             for headline_text in headlines:
                 headline_asset = client.get_type("AdTextAsset")
                 headline_asset.text = headline_text
                 responsive_search_ad_info.headlines.append(headline_asset)
             
-            # Add descriptions (max 4, min 2) 
-            descriptions = descriptions[:4]  # Limit to API max
+            # Add descriptions
             for description_text in descriptions:
                 description_asset = client.get_type("AdTextAsset")
                 description_asset.text = description_text
@@ -369,15 +384,22 @@ class AdTools:
         that can mutate Ad fields. Content and URL changes trigger ad
         re-review by Google. A call that changes both sends them in one
         request, so Google applies both or neither.
+
+        New headlines or descriptions replace the whole list. Text that stays
+        keeps its pinned position; pins on text that goes are reported in
+        dropped_pins.
         """
+        if error := _content_error(headlines, descriptions, final_urls):
+            return {"success": False, "error": error}
         try:
             client = self.auth_manager.get_client(customer_id)
 
             updated_fields = []
+            dropped_pins = []
             ad_group_ad_operation = None
             ad_operation = None
 
-            if status:
+            if status is not None:
                 ad_group_ad_service = client.get_service("AdGroupAdService")
                 ad_group_ad_operation = client.get_type("AdGroupAdOperation")
                 ad_group_ad = ad_group_ad_operation.update
@@ -398,18 +420,22 @@ class AdTools:
                 )
                 updated_fields.append("status")
 
-            if headlines or descriptions or final_urls or path1 is not None or path2 is not None:
+            if any(value is not None for value in (headlines, descriptions, final_urls, path1, path2)):
                 # An ad's own resource name leaves out its ad group, so Google
                 # would accept a mismatched ad_group_id. Check it here.
                 matches = client.get_service("GoogleAdsService").search(
                     customer_id=customer_id,
                     query=(
-                        "SELECT ad_group_ad.ad.id FROM ad_group_ad "
+                        "SELECT ad_group_ad.ad.id, "
+                        "ad_group_ad.ad.responsive_search_ad.headlines, "
+                        "ad_group_ad.ad.responsive_search_ad.descriptions "
+                        "FROM ad_group_ad "
                         f"WHERE ad_group.id = {int(ad_group_id)} "
                         f"AND ad_group_ad.ad.id = {int(ad_id)}"
                     ),
                 )
-                if not list(matches):
+                current = next(iter(matches), None)
+                if current is None:
                     return {
                         "success": False,
                         "error": f"Ad {ad_id} is not in ad group {ad_group_id}; nothing changed",
@@ -421,21 +447,24 @@ class AdTools:
                 ad.resource_name = ad_service.ad_path(customer_id, ad_id)
                 mask_paths = []
 
-                if headlines:
-                    for headline in headlines[:15]:  # Max 15 headlines
-                        headline_asset = client.get_type("AdTextAsset")
-                        headline_asset.text = headline
-                        ad.responsive_search_ad.headlines.append(headline_asset)
-                    mask_paths.append("responsive_search_ad.headlines")
+                for field, texts in (("headlines", headlines), ("descriptions", descriptions)):
+                    if texts is None:
+                        continue
+                    pins = {
+                        asset.text: asset.pinned_field
+                        for asset in getattr(current.ad_group_ad.ad.responsive_search_ad, field)
+                        if asset.pinned_field
+                    }
+                    for text in texts:
+                        asset = client.get_type("AdTextAsset")
+                        asset.text = text
+                        if text in pins:
+                            asset.pinned_field = pins.pop(text)
+                        getattr(ad.responsive_search_ad, field).append(asset)
+                    dropped_pins += [{"text": t, "position": p.name} for t, p in pins.items()]
+                    mask_paths.append(f"responsive_search_ad.{field}")
 
-                if descriptions:
-                    for description in descriptions[:4]:  # Max 4 descriptions
-                        description_asset = client.get_type("AdTextAsset")
-                        description_asset.text = description
-                        ad.responsive_search_ad.descriptions.append(description_asset)
-                    mask_paths.append("responsive_search_ad.descriptions")
-
-                if final_urls:
+                if final_urls is not None:
                     ad.final_urls.extend(final_urls)
                     mask_paths.append("final_urls")
 
@@ -482,7 +511,9 @@ class AdTools:
                 "success": True,
                 "ad_id": ad_id,
                 "updated_fields": updated_fields,
+                "resource_name": resource_names[0],
                 "resource_names": resource_names,
+                "dropped_pins": dropped_pins,
             }
 
         except GoogleAdsException as e:

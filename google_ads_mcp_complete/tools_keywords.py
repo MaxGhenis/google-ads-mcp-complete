@@ -137,16 +137,17 @@ class KeywordTools:
         - Campaign level: add_negative_keywords(customer_id='123', keywords=['free', 'cheap'], campaign_id='456')
         - Ad group level: add_negative_keywords(customer_id='123', keywords=['trial'], ad_group_id='789')
         """
-        if bool(campaign_id) == bool(ad_group_id):
+        given = [value for value in (campaign_id, ad_group_id) if value is not None]
+        if len(given) != 1 or not str(given[0]).strip():
             return {
                 "success": False,
-                "error": "Give campaign_id or ad_group_id, and not both",
+                "error": "Give campaign_id or ad_group_id, not both, and leave the other one out",
                 "error_type": "ValidationError"
             }
         try:
             client = self.auth_manager.get_client(customer_id)
             
-            if campaign_id:
+            if campaign_id is not None:
                 # Campaign-level negative keywords
                 campaign_criterion_service = client.get_service("CampaignCriterionService")
                 operations = []
