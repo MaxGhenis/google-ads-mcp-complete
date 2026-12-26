@@ -52,13 +52,13 @@ class AdTools:
         if level not in kinds or (level == "customer") != (parent_id is None):
             return {"success": False, "error": "Give campaign or ad_group with parent_id, or customer without it"}
         ids = [asset_id] if parent_id is None else [parent_id, asset_id]
-        if not all(re.fullmatch("[0-9]+", i) for i in ids):
-            return {"success": False, "error": f"IDs must be numbers (got {ids}); nothing changed"}
+        if not all(re.fullmatch("[0-9]+", i) for i in (customer_id, *ids)):
+            return {"success": False, "error": f"IDs must be numbers (got {[customer_id, *ids]}); nothing changed"}
         type_name, path, mutate = kinds[level]
         try:
             client = self.auth_manager.get_client(customer_id)
             kind = field_type.upper()
-            if kind not in client.enums.AssetFieldTypeEnum.__members__:
+            if kind not in client.enums.AssetFieldTypeEnum.__members__ or kind in ("UNSPECIFIED", "UNKNOWN"):
                 return {"success": False, "error": f"Google has no asset type {field_type!r}; nothing changed"}
             service = client.get_service(f"{type_name}Service")
             operation = client.get_type(f"{type_name}Operation")

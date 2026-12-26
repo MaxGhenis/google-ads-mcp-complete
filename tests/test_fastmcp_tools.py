@@ -40,12 +40,15 @@ CUSTOMER, CAMPAIGN, GROUP, ITEM = "0000000000", "1", "2", "3"
 ROOT = GoogleAdsRow.pb(GoogleAdsRow()).DESCRIPTOR
 
 
-def _missing(parts):
-    """The first part of a field path that v26 doesn't have, or None. Stops at a plain value."""
+def _missing(parts, query=False):
+    """The first part of a field path that v26 doesn't have, or None.
+
+    In code, what follows a plain value is Python, such as `.name`. In a query it's a mistake.
+    """
     message = ROOT
     for part in parts:
         if message is None:
-            return None
+            return part if query else None
         field = message.fields_by_name.get(part) or message.fields_by_name.get(f"{part}_")
         if field is None:
             return part
@@ -56,9 +59,9 @@ def _missing(parts):
 def _selected(query):
     """The fields a query selects. Fails on any field, or table, that v26 doesn't have."""
     paths = re.findall(r"[a-z_]\w*(?:\.\w+)+", re.sub(r"'[^']*'", "", query))
-    assert [p for p in paths if _missing(p.split("."))] == []
+    assert [p for p in paths if _missing(p.split("."), query=True)] == []
     fields, table = re.fullmatch(r"\s*SELECT\s+(.+?)\s+FROM\s+(\w+)\b.*", query, re.S).groups()
-    assert table in ROOT.fields_by_name
+    assert table in ROOT.fields_by_name and table not in ("metrics", "segments")
     return re.split(r"\s*,\s*", fields)
 
 
@@ -234,9 +237,25 @@ async def test_pause_asset_link_refuses_a_mismatched_level(sent, level, parent):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("customer", ["", " ", "000-000-0000"])
+async def test_pause_asset_link_refuses_an_unusable_customer_id(sent, customer):
+    for level, parent in (("customer", None), ("campaign", CAMPAIGN)):
+        result = await server.pause_asset_link(customer, level, ITEM, "SITELINK", parent)
+        assert not result["success"] and "nothing changed" in result["error"]
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_required_name_can_be_the_word_null(sent):
+    await server.mcp.call_tool("create_ad_group", {"customer_id": CUSTOMER, "campaign_id": CAMPAIGN, "name": "null"})
+    assert sent[0][1][0].create.name == "null"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("level, asset, kind, parent", [
     ("campaign", ITEM, "SITELINK", ""), ("ad_group", ITEM, "SITELINK", "  "), ("ad_group", ITEM, "SITELINK", "2~9"),
     ("customer", "", "SITELINK", None), ("campaign", ITEM, "", CAMPAIGN), ("campaign", ITEM, "SITELNK", CAMPAIGN),
+    ("campaign", ITEM, "UNKNOWN", CAMPAIGN),
 ])
 async def test_pause_asset_link_refuses_unusable_ids_and_types(sent, level, asset, kind, parent):
     result = await server.pause_asset_link(CUSTOMER, level, asset, kind, parent)
@@ -579,24 +598,29 @@ def test_the_client_always_uses_proto_plus(monkeypatch):
 
 
 def _named_in(tree):
-    """Every field path in the text (queries, help) and in code that reads a result row."""
+    """Every field path in queries, in other text and in code that reads a result row.
+
+    Yields the path and whether it stands in a query. A query runs from SELECT to a blank line,
+    a code fence or the end of the text.
+    """
     for node in ast.walk(tree):
         if isinstance(node, (ast.JoinedStr, ast.Constant)):
             parts = node.values if isinstance(node, ast.JoinedStr) else [node]
             text = "".join(str(p.value) if isinstance(p, ast.Constant) else "{}" for p in parts)
-            for fields in re.findall(r"\bSELECT\s(.+?)\sFROM\s+[a-z_]+\b", text, re.S):
-                yield from (path.split(".") for path in re.findall(r"[a-z_]+(?:\.\w+)+", fields))
+            for query in re.findall(r"\bSELECT\s(?:(?!\n\s*\n|```).)+?\sFROM\s+[a-z_]+\b(?:(?!\n\s*\n|```).)*", text, re.S):
+                named = re.findall(r"[a-z_]+(?:\.\w+)+", re.sub(r"'[^']*'", "", query))
+                yield from ((path.split("."), True) for path in named)
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for path in re.findall(r"(?<![\w./])[a-z_]+(?:\.[a-z_][a-z_0-9]*)+", node.value):
                 if path.split(".")[0] in ROOT.fields_by_name:
-                    yield path.split(".")
+                    yield path.split("."), False
         elif isinstance(node, ast.Attribute):
             parts, value = [node.attr], node.value
             while isinstance(value, ast.Attribute):
                 parts.insert(0, value.attr)
                 value = value.value
-            if isinstance(value, ast.Name) and value.id == "row" and parts[0] in ROOT.fields_by_name:
-                yield parts
+            if isinstance(value, ast.Name) and value.id == "row" and parts != ["_pb"]:
+                yield parts, False
 
 
 def test_fields_named_in_queries_help_and_row_reads_exist_in_v26():
@@ -604,10 +628,10 @@ def test_fields_named_in_queries_help_and_row_reads_exist_in_v26():
 
     unknown, seen = [], 0
     for file in sorted(Path(server.__file__).parent.glob("*.py")):
-        for parts in _named_in(ast.parse(file.read_text())):
+        for parts, query in _named_in(ast.parse(file.read_text())):
             seen += 1
             # list_extensions in the older server reads a table Google removed. Renaming can't fix that.
-            if _missing(parts) and parts[0] != "extension_feed_item":
+            if _missing(parts, query) and parts[0] != "extension_feed_item":
                 unknown.append((file.name, ".".join(parts)))
     names = {*RATIOS, *WEIGHTED, *WEIGHTED.values(), *(part for pair in RATIOS.values() for part in pair)}
     unknown += [name for name in names if _missing(["metrics", name])]

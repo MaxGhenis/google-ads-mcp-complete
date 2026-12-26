@@ -26,7 +26,8 @@ class StrictFastMCP(FastMCP):
     """Refuses arguments FastMCP would drop, so a misspelled one can't change the wrong thing.
 
     FastMCP ignores names a tool doesn't have, and reads the text "null" as
-    "not given". Either way a call would run without something it asked for.
+    "not given" for an optional argument. Either way a call would run without
+    something it asked for. A required text, such as a name, can still be "null".
     """
 
     async def call_tool(self, name, arguments):
@@ -36,7 +37,8 @@ class StrictFastMCP(FastMCP):
             unknown = sorted(set(arguments) - set(known))
             if unknown:
                 raise ToolError(f"{name} has no {', '.join(unknown)}; it takes {', '.join(known)}. Nothing was run")
-            null = sorted(k for k, v in arguments.items() if isinstance(v, str) and v.strip() == "null")
+            read = tool.fn_metadata.pre_parse_json(arguments)
+            null = sorted(k for k, v in arguments.items() if v is not None and read[k] is None)
             if null:
                 raise ToolError(f'{", ".join(null)} can\'t be the text "null"; leave it out instead. Nothing was run')
         return await super().call_tool(name, arguments)
