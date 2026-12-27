@@ -783,7 +783,7 @@ async def test_create_search_campaign_never_trusts_a_garbled_answer(google, monk
     garbled += [items[:i] + [(None, "")] + items[i + 1:] for i in range(len(items))]
     for i, (kind, name) in enumerate(items):
         start, end = name.rsplit("/", 1)
-        ends = [""] if "criterion" in kind else ["", "x", "~", f"~{end}", f"{end}~", f"{end}~~9", f"{end}~9", "9 9", "999~265", ".*", "٣"]
+        ends = [""] if "criterion" in kind else ["", "x", "~", f"~{end}", f"{end}~", f"{end}~~9", f"{end}~9", "9 9", "999~265", f".{end[1:]}", "٣"]
         garbled += [items[:i] + [(kind, start and f"{start}/{e}" if e else "")] + items[i + 1:] for e in ends]
     for wrong in garbled:
         monkeypatch.setitem(globals(), "_campaign_response", lambda request: answer(wrong))
