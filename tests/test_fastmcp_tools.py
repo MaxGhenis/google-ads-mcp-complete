@@ -581,7 +581,10 @@ async def test_create_search_campaign_is_one_atomic_request(google):
     location, language, blocked = [op.campaign_criterion_operation.create for op in ops[2:5]]
     first, second = [op.ad_group_operation.create for op in ops[5:7]]
     for child in (location, language, blocked, first, second):
-        assert child.campaign == campaign.resource_name and child.status.name == "ENABLED"
+        assert child.campaign == campaign.resource_name
+    assert first.status.name == second.status.name == "ENABLED"
+    # Google refuses a status on a negative, and doesn't need one on a target.
+    assert [c.status.name for c in (location, language, blocked)] == ["UNSPECIFIED"] * 3
     assert not location.negative and location.location.geo_target_constant == "geoTargetConstants/2840"
     assert not language.negative and language.language.language_constant == "languageConstants/1000"
     assert blocked.negative and (blocked.keyword.text, blocked.keyword.match_type.name) == ("free trial", "PHRASE")
@@ -596,7 +599,8 @@ async def test_create_search_campaign_is_one_atomic_request(google):
     ]
     ads = [op.ad_group_ad_operation.create for op in ops[11:]]
     assert [ad.ad_group for ad in ads] == [a, a, b]
-    assert all(child.status.name == "ENABLED" for child in words + ads)
+    assert [w.status.name for w in words] == ["ENABLED", "UNSPECIFIED", "ENABLED", "ENABLED"]
+    assert all(ad.status.name == "ENABLED" for ad in ads)
     for link, expected in zip(ads, [SEARCH_AD, second_ad, second_ad]):
         rsa = link.ad.responsive_search_ad
         assert [h.text for h in rsa.headlines] == expected["headlines"]
@@ -630,6 +634,106 @@ async def test_create_search_campaign_conversions_and_custom_targets(google):
 
 
 @pytest.mark.asyncio
+async def test_create_search_campaign_allows_the_longest_keywords_and_a_narrower_block(google):
+    longest = [{"text": "a" * 80, "match_type": "BROAD"}, {"text": " ".join("abcdefghij"), "match_type": "BROAD"}]
+    narrower = [KEYWORD | {"match_type": "PHRASE"}]
+    group = SEARCH_GROUP | {"keywords": [KEYWORD, *longest], "negative_keywords": narrower}
+    assert (await server.create_search_campaign(**(SEARCH | {"ad_groups": [group]})))["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given, field, value", [
+    ({"start_date": "2027-01-02"}, "start_date_time", "2027-01-02 00:00:00"),
+    ({"end_date": "2027-02-03"}, "end_date_time", "2027-02-03 23:59:59"),
+])
+async def test_create_search_campaign_takes_one_date_alone(google, given, field, value):
+    assert (await server.create_search_campaign(**(SEARCH | given)))["success"]
+    campaign = google.requests[0].mutate_operations[1].campaign_operation.create
+    assert getattr(campaign, field) == value
+    assert len({"start_date_time", "end_date_time"} & {f.name for f, _ in campaign._pb.ListFields()}) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_search_campaign_sends_every_item_of_every_list(google):
+    def words(*texts):
+        return [{"text": text, "match_type": "BROAD"} for text in texts]
+
+    urls = ["https://example.com/a", "http://example.com/b?c=d"]
+    group = {"name": "g", "keywords": words("a", "b", "c"), "negative_keywords": words("d", "e", "f"),
+             "ads": [SEARCH_AD | {"final_urls": urls}]}
+    result = await server.create_search_campaign(**(SEARCH | {
+        "ad_groups": [group], "negative_keywords": words("g", "h", "i"), "status": "ENABLED", "validate_only": True,
+    }))
+    assert result["success"], result
+    [request] = google.requests
+    ops = request.mutate_operations
+    # What Google checks is what a real call would create, status included.
+    assert request.validate_only and ops[1].campaign_operation.create.status.name == "ENABLED"
+    blocked = [op.campaign_criterion_operation.create for op in ops if "campaign_criterion_operation" in op]
+    assert [c.keyword.text for c in blocked if c.negative] == ["g", "h", "i"]
+    own = [op.ad_group_criterion_operation.create for op in ops if "ad_group_criterion_operation" in op]
+    assert [(c.negative, c.keyword.text) for c in own] == [
+        (False, "a"), (False, "b"), (False, "c"), (True, "d"), (True, "e"), (True, "f"),
+    ]
+    assert list(ops[-1].ad_group_ad_operation.create.ad.final_urls) == urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [
+    {"daily_budget_micros": "100000000"}, {"daily_budget_micros": True}, {"max_cpc_micros": "1"},
+    {"max_cpc_micros": True}, {"contains_eu_political_ads": "no"}, {"contains_eu_political_ads": 0},
+    {"validate_only": "off"}, {"validate_only": 0}, {"location_ids": "[]"}, {"language_ids": "[]"},
+    {"location_ids": []}, {"language_ids": []}, {"location_ids": [2840]},
+])
+async def test_create_search_campaign_reads_values_strictly_both_ways(google, bad):
+    async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
+        answer = await client.call_tool("create_search_campaign", SEARCH | {"status": "ENABLED"} | bad)
+    assert answer.isError or not json.loads(answer.content[0].text)["success"]
+    result = await server.create_search_campaign(**(SEARCH | {"status": "ENABLED"} | bad))
+    assert not result["success"] and next(iter(bad)) in result["error"]
+    assert google.sent == google.queries == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", [TimeoutError("slow"), ConnectionResetError("cut off")])
+async def test_create_search_campaign_without_an_answer_may_have_worked(google, problem):
+    google.rejection = problem
+    result = await server.create_search_campaign(**SEARCH)
+    assert not result["success"] and result["may_have_been_created"]
+    assert str(problem) in result["error"] and "list_campaigns" in result["error"] and "Calculators" in result["error"]
+    assert "Nothing was created" not in result["error"]
+    checked = await server.create_search_campaign(**SEARCH, validate_only=True)
+    assert not checked["success"] and "may_have_been_created" not in checked
+    assert "nothing was validated" in checked["error"]
+    assert len(google.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_create_search_campaign_checks_what_google_returned(google, monkeypatch):
+    real = _campaign_response
+
+    def swapped(request):
+        other = MutateGoogleAdsRequest(request)
+        other.validate_only = not request.validate_only
+        return real(other)
+
+    monkeypatch.setitem(globals(), "_campaign_response", swapped)
+    created = await server.create_search_campaign(**SEARCH, validate_only=True)
+    assert not created["success"] and created["may_have_been_created"] and "validate_only" in created["error"]
+    empty = await server.create_search_campaign(**SEARCH)
+    assert not empty["success"] and empty["may_have_been_created"] and "0 of 7" in empty["error"]
+
+    def one_short(request):
+        answer = real(request)
+        answer.mutate_operation_responses.pop()
+        return answer
+
+    monkeypatch.setitem(globals(), "_campaign_response", one_short)
+    short = await server.create_search_campaign(**SEARCH)
+    assert not short["success"] and short["may_have_been_created"] and "6 of 7" in short["error"]
+
+
+@pytest.mark.asyncio
 async def test_create_search_campaign_through_mcp(google):
     async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
         tool = next(tool for tool in (await client.list_tools()).tools if tool.name == "create_search_campaign")
@@ -660,6 +764,12 @@ async def test_create_search_campaign_through_mcp(google):
     ({"location_ids": ["2840", "12a"]}, "location_ids"),
     ({"language_ids": ["١٢"]}, "language_ids"),
     ({"name": "  "}, "name"),
+    ({"name": "two\nlines"}, "name"),
+    ({"name": "line\n"}, "name"),
+    ({"daily_budget_micros": 2**63}, "daily_budget_micros"),
+    ({"max_cpc_micros": 2**63}, "max_cpc_micros"),
+    ({"max_cpc_micros": -1}, "max_cpc_micros"),
+    ({"negative_keywords": [KEYWORD | {"text": " Tax  ESTIMATE"}]}, "also a negative keyword"),
     ({"daily_budget_micros": 0}, "daily_budget_micros"),
     ({"daily_budget_micros": -1}, "daily_budget_micros"),
     ({"daily_budget_micros": 1.5}, "daily_budget_micros"),
@@ -697,12 +807,17 @@ async def test_create_search_campaign_refuses_invalid_settings(google, bad, prob
     ({"negative_keywords": [KEYWORD | {"text": " "}]}, "text"),
     ({"negative_keywords": [KEYWORD | {"match_type": "TYPO"}]}, "match_type"),
     ({"negative_keywords": [KEYWORD | {"negative": True}]}, "negative"),
+    ({"keywords": [KEYWORD | {"text": "a" * 81}]}, "80 characters"),
+    ({"keywords": [KEYWORD | {"text": "a " * 11}]}, "10 words"),
+    ({"negative_keywords": [KEYWORD | {"text": "a" * 81}]}, "80 characters"),
+    ({"negative_keywords": [KEYWORD | {"text": "Tax estimate"}]}, "also a negative keyword"),
     ({"ads": []}, "ads"),
     ({"ads": [{}]}, "headlines"),
     *[({"ads": [SEARCH_AD | change]}, next(iter(change))) for change in [
         *BAD_CONTENT, {"final_urls": ["url"] * 21}, {"final_urls": None}, {"final_url": "url"},
         {"headlines": ["h1", "h2", "h" * 31]}, {"descriptions": ["d1", "d" * 91]},
-        {"path1": "a" * 16}, {"path2": "b" * 16},
+        {"path1": "a" * 16}, {"path2": "b" * 16}, {"path2": "b"},
+        {"final_urls": ["example.com"]}, {"final_urls": ["https://"]}, {"final_urls": ["https://example.com/a b"]},
     ]],
 ])
 async def test_create_search_campaign_refuses_a_bad_second_group(google, bad, problem):

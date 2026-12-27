@@ -8,6 +8,7 @@ from pathlib import Path
 import structlog
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import StrictBool, StrictInt
 
 # stdout carries the MCP JSON-RPC protocol; structlog must write to stderr or
 # log lines (auth, tool activity) corrupt protocol messages.
@@ -227,18 +228,18 @@ async def get_keyword_performance(
 async def create_search_campaign(
     customer_id: str,
     name: str,
-    daily_budget_micros: int,
+    daily_budget_micros: StrictInt,
     bidding: str,
-    contains_eu_political_ads: bool,
+    contains_eu_political_ads: StrictBool,
     ad_groups: List[Dict[str, Any]],
-    max_cpc_micros: Optional[int] = None,
+    max_cpc_micros: Optional[StrictInt] = None,
     negative_keywords: Optional[List[Dict[str, Any]]] = None,
     location_ids: Optional[List[str]] = None,
     language_ids: Optional[List[str]] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     status: str = "PAUSED",
-    validate_only: bool = False,
+    validate_only: StrictBool = False,
 ) -> Dict[str, Any]:
     """Create a Google Search campaign and all its contents in one transaction.
 
@@ -253,8 +254,10 @@ async def create_search_campaign(
     (3-15, up to 30 characters each), descriptions (2-4, up to 90 each)
     and final_urls. Optional path1 and path2 allow 15 characters each.
 
-    Targeting defaults to the US (2840) and English (1000). Use YYYY-MM-DD
-    for dates. Set validate_only to check with Google without creating anything.
+    Targeting defaults to the US (2840) and English (1000); an empty list is
+    refused. Use YYYY-MM-DD for dates. Set validate_only to check with Google
+    without creating anything. If the answer says may_have_been_created, look
+    for the campaign before trying again.
     """
     tools = _get_tools()
     return await tools["campaigns"].create_search_campaign(

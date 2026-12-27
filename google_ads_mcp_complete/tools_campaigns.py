@@ -18,7 +18,15 @@ logger = structlog.get_logger(__name__)
 def _nonblank(text):
     if not text.strip():
         raise ValueError("must not be blank")
+    if text.splitlines() != [text]:
+        raise ValueError("must be one line")
     return text
+
+
+def _keyword_text(text):
+    if len(text) > 80 or len(text.split()) > 10:
+        raise ValueError("must be at most 80 characters and 10 words")
+    return _nonblank(text)
 
 
 def _digits(value):
@@ -34,18 +42,27 @@ def _campaign_date(value):
 
 
 class _Keyword(BaseModel, extra="forbid"):
-    text: Annotated[str, AfterValidator(_nonblank)]
+    text: Annotated[str, AfterValidator(_keyword_text)]
     match_type: Literal["BROAD", "PHRASE", "EXACT"]
+
+    def key(self):
+        return " ".join(self.text.casefold().split()), self.match_type
 
 
 def _unique_keywords(words):
     seen = set()
     for word in words:
-        key = (" ".join(word.text.casefold().split()), word.match_type)
-        if key in seen:
+        if word.key() in seen:
             raise ValueError(f"duplicate keyword {word.text!r} ({word.match_type})")
-        seen.add(key)
+        seen.add(word.key())
     return words
+
+
+def _check_not_blocked(keywords, negatives):
+    blocked = {word.key() for word in negatives}
+    for word in keywords:
+        if word.key() in blocked:
+            raise ValueError(f"keyword {word.text!r} ({word.match_type}) is also a negative keyword")
 
 
 _Keywords = Annotated[List[_Keyword], AfterValidator(_unique_keywords)]
@@ -57,7 +74,7 @@ _Micros = Annotated[int, Field(gt=0, le=2**63 - 1)]
 class _SearchAd(BaseModel, extra="forbid"):
     headlines: List[Annotated[str, Field(max_length=30)]]
     descriptions: List[Annotated[str, Field(max_length=90)]]
-    final_urls: List[str]
+    final_urls: List[Annotated[str, Field(pattern=r"^https?://[^\s/]\S*$")]]
     path1: Optional[str] = Field(None, max_length=15)
     path2: Optional[str] = Field(None, max_length=15)
 
@@ -65,6 +82,8 @@ class _SearchAd(BaseModel, extra="forbid"):
     def check_content(self):
         if error := _content_error(self.headlines, self.descriptions, self.final_urls):
             raise ValueError(error.removesuffix("; nothing changed"))
+        if self.path2 and not self.path1:
+            raise ValueError("path2 needs path1")
         return self
 
 
@@ -73,6 +92,11 @@ class _SearchGroup(BaseModel, extra="forbid"):
     keywords: _Keywords = Field(min_length=1)
     negative_keywords: _Keywords = Field(default_factory=list)
     ads: List[_SearchAd] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_keywords(self):
+        _check_not_blocked(self.keywords, self.negative_keywords)
+        return self
 
 
 class _SearchCampaign(BaseModel, extra="forbid", strict=True):
@@ -84,8 +108,9 @@ class _SearchCampaign(BaseModel, extra="forbid", strict=True):
     ad_groups: List[_SearchGroup] = Field(min_length=1)
     max_cpc_micros: Optional[_Micros] = None
     negative_keywords: Optional[_Keywords] = None
-    location_ids: Optional[List[_ID]] = None
-    language_ids: Optional[List[_ID]] = None
+    # An empty list would target everywhere, so leave these out for the defaults.
+    location_ids: Optional[Annotated[List[_ID], Field(min_length=1)]] = None
+    language_ids: Optional[Annotated[List[_ID], Field(min_length=1)]] = None
     start_date: Optional[_Date] = None
     end_date: Optional[_Date] = None
     status: Literal["PAUSED", "ENABLED"] = "PAUSED"
@@ -97,6 +122,8 @@ class _SearchCampaign(BaseModel, extra="forbid", strict=True):
             raise ValueError("max_cpc_micros cannot be used with MAXIMIZE_CONVERSIONS")
         if self.start_date and self.end_date and self.end_date < self.start_date:
             raise ValueError("end_date is before start_date")
+        for group in self.ad_groups:
+            _check_not_blocked(group.keywords, self.negative_keywords or [])
         return self
 
 
@@ -153,7 +180,6 @@ def _search_operations(client, service, spec: _SearchCampaign):
     def campaign_criterion():
         criterion = create("campaign_criterion")
         criterion.campaign = campaign.resource_name
-        criterion.status = enums.CampaignCriterionStatusEnum.ENABLED
         return criterion
 
     for location in (["2840"] if spec.location_ids is None else spec.location_ids):
@@ -182,8 +208,9 @@ def _search_operations(client, service, spec: _SearchCampaign):
             for word in words:
                 criterion = create("ad_group_criterion")
                 criterion.ad_group = parent_name
-                criterion.status = enums.AdGroupCriterionStatusEnum.ENABLED
                 criterion.negative = negative
+                if not negative:  # Google refuses a status on a negative
+                    criterion.status = enums.AdGroupCriterionStatusEnum.ENABLED
                 criterion.keyword.text = word.text
                 criterion.keyword.match_type = enums.KeywordMatchTypeEnum[word.match_type]
 
@@ -220,25 +247,44 @@ class CampaignTools:
             reason = error["msg"].removeprefix("Value error, ")
             return {"success": False, "error": f"{field} {reason}. Nothing was created".strip()}
 
+        def unclear(what):
+            return {
+                "success": False,
+                "may_have_been_created": True,
+                "error": f"{what}. The campaign may have been created: look for {spec.name!r} with list_campaigns "
+                "before trying again, and keep that name so Google refuses a second one",
+            }
+
+        client = self.auth_manager.get_client(spec.customer_id)
+        service = client.get_service("GoogleAdsService")
+        request = client.get_type("MutateGoogleAdsRequest")
+        request.customer_id = spec.customer_id
+        request.validate_only = spec.validate_only
+        request.mutate_operations.extend(_search_operations(client, service, spec))
         try:
-            client = self.auth_manager.get_client(spec.customer_id)
-            service = client.get_service("GoogleAdsService")
-            request = client.get_type("MutateGoogleAdsRequest")
-            request.customer_id = spec.customer_id
-            request.validate_only = spec.validate_only
-            request.mutate_operations.extend(_search_operations(client, service, spec))
             response = service.mutate(request=request)
         except GoogleAdsException as e:
             return self.error_handler.format_error_response(e)
+        except Exception as e:  # a timeout or dropped connection says nothing about what Google did
+            problem = f"No answer from Google ({type(e).__name__}: {e})"
+            if spec.validate_only:
+                return {"success": False, "error": f"{problem}. Nothing was created, and nothing was validated"}
+            return unclear(problem)
 
+        results = response.mutate_operation_responses
+        kinds = [r._pb.WhichOneof("response") for r in results]
+        created = [kind for r, kind in zip(results, kinds) if kind and getattr(r, kind).resource_name]
         if spec.validate_only:
+            if created:
+                return unclear("Google returned new IDs for a validate_only request")
             return {
                 "success": True,
                 "validate_only": True,
                 "message": "Google validated the campaign. Nothing was created.",
             }
+        if len(created) != len(request.mutate_operations):
+            return unclear(f"Google returned {len(created)} of {len(request.mutate_operations)} new IDs")
 
-        results = response.mutate_operation_responses
         group_ids = (resource_id(r.ad_group_result.resource_name) for r in results if "ad_group_result" in r)
         ad_ids = (resource_id(r.ad_group_ad_result.resource_name) for r in results if "ad_group_ad_result" in r)
         return {
