@@ -14,6 +14,7 @@ from google.ads.googleads.v26.services.types.google_ads_service import (
     GoogleAdsRow,
     MutateGoogleAdsRequest,
     MutateGoogleAdsResponse,
+    MutateOperationResponse,
 )
 from google.auth.credentials import AnonymousCredentials
 from google.protobuf.field_mask_pb2 import FieldMask
@@ -704,7 +705,7 @@ async def test_create_search_campaign_without_an_answer_may_have_worked(google, 
     assert "Nothing was created" not in result["error"]
     checked = await server.create_search_campaign(**SEARCH, validate_only=True)
     assert not checked["success"] and "may_have_been_created" not in checked
-    assert "nothing was validated" in checked["error"]
+    assert "Nothing was created" in checked["error"] and "result of the check is unknown" in checked["error"]
     assert len(google.sent) == 2
 
 
@@ -721,16 +722,68 @@ async def test_create_search_campaign_checks_what_google_returned(google, monkey
     created = await server.create_search_campaign(**SEARCH, validate_only=True)
     assert not created["success"] and created["may_have_been_created"] and "validate_only" in created["error"]
     empty = await server.create_search_campaign(**SEARCH)
-    assert not empty["success"] and empty["may_have_been_created"] and "0 of 7" in empty["error"]
+    assert not empty["success"] and empty["may_have_been_created"] and "0 new IDs for 7" in empty["error"]
 
-    def one_short(request):
-        answer = real(request)
-        answer.mutate_operation_responses.pop()
+    def changed(change):
+        def answer(request):
+            response = real(request)
+            change(response.mutate_operation_responses)
+            return response
         return answer
 
-    monkeypatch.setitem(globals(), "_campaign_response", one_short)
-    short = await server.create_search_campaign(**SEARCH)
-    assert not short["success"] and short["may_have_been_created"] and "6 of 7" in short["error"]
+    def swap(results):
+        results[0], results[1] = MutateOperationResponse(results[1]), MutateOperationResponse(results[0])
+
+    def blank(results):
+        results[-1].ad_group_ad_result.resource_name = ""
+
+    for change, ids in [(lambda results: results.pop(), 6), (blank, 6), (swap, 7)]:
+        monkeypatch.setitem(globals(), "_campaign_response", changed(change))
+        wrong = await server.create_search_campaign(**SEARCH)
+        assert not wrong["success"] and wrong["may_have_been_created"] and f"{ids} new IDs for 7" in wrong["error"]
+
+    # A check may answer with empty results; only an ID means something was made.
+    monkeypatch.setitem(globals(), "_campaign_response", lambda request: MutateGoogleAdsResponse(
+        mutate_operation_responses=[{"campaign_result": {}}] * 7))
+    assert (await server.create_search_campaign(**SEARCH, validate_only=True))["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code, unclear", [
+    ({"internal_error": "DEADLINE_EXCEEDED"}, True), ({"internal_error": "TRANSIENT_ERROR"}, True),
+    ({"internal_error": "INTERNAL_ERROR"}, True), ({"campaign_error": "DUPLICATE_CAMPAIGN_NAME"}, False),
+])
+async def test_create_search_campaign_after_googles_own_failure(google, code, unclear):
+    from google.ads.googleads.errors import GoogleAdsException
+    from google.ads.googleads.v26.errors.types.errors import GoogleAdsFailure
+
+    google.rejection = GoogleAdsException(
+        None, None, GoogleAdsFailure(errors=[{"error_code": code, "message": "m"}]), "req-18")
+    result = await server.create_search_campaign(**SEARCH)
+    assert not result["success"] and result["request_id"] == "req-18" and result["errors"][0]["message"] == "m"
+    assert ("may_have_been_created" in result, "error" in result) == (unclear, unclear)
+    checked = await server.create_search_campaign(**SEARCH, validate_only=True)
+    assert not checked["success"] and "may_have_been_created" not in checked
+
+
+@pytest.mark.asyncio
+async def test_create_search_campaign_reads_a_list_sent_as_text_as_that_list(google):
+    """Some MCP clients send lists as JSON text."""
+    lists = {"location_ids": ["2840", "2124"], "ad_groups": [SEARCH_GROUP], "negative_keywords": [KEYWORD | {"text": "x"}]}
+    async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
+        for given in (lists, {name: json.dumps(value) for name, value in lists.items()}):
+            answer = await client.call_tool("create_search_campaign", SEARCH | given)
+            assert json.loads(answer.content[0].text)["success"]
+    assert google.requests[0] == google.requests[1]
+
+
+@pytest.mark.asyncio
+async def test_create_search_campaign_allows_any_web_address_and_empty_paths(google):
+    ad = SEARCH_AD | {"final_urls": ["HTTPS://Example.com", "http://example.com/a?b#c"], "path1": "", "path2": ""}
+    assert (await server.create_search_campaign(**(SEARCH | {"ad_groups": [SEARCH_GROUP | {"ads": [ad]}]})))["success"]
+    sent_ad = google.requests[0].mutate_operations[-1].ad_group_ad_operation.create.ad
+    assert list(sent_ad.final_urls) == ad["final_urls"]
+    assert "path1" not in sent_ad.responsive_search_ad and "path2" not in sent_ad.responsive_search_ad
 
 
 @pytest.mark.asyncio
@@ -766,6 +819,7 @@ async def test_create_search_campaign_through_mcp(google):
     ({"name": "  "}, "name"),
     ({"name": "two\nlines"}, "name"),
     ({"name": "line\n"}, "name"),
+    ({"name": "a\0b"}, "name"),
     ({"daily_budget_micros": 2**63}, "daily_budget_micros"),
     ({"max_cpc_micros": 2**63}, "max_cpc_micros"),
     ({"max_cpc_micros": -1}, "max_cpc_micros"),
@@ -817,7 +871,8 @@ async def test_create_search_campaign_refuses_invalid_settings(google, bad, prob
         *BAD_CONTENT, {"final_urls": ["url"] * 21}, {"final_urls": None}, {"final_url": "url"},
         {"headlines": ["h1", "h2", "h" * 31]}, {"descriptions": ["d1", "d" * 91]},
         {"path1": "a" * 16}, {"path2": "b" * 16}, {"path2": "b"},
-        {"final_urls": ["example.com"]}, {"final_urls": ["https://"]}, {"final_urls": ["https://example.com/a b"]},
+        {"final_urls": ["example.com"]}, {"final_urls": ["https://"]}, {"final_urls": ["https://?q=1"]}, {"final_urls": ["ftp://a.com"]},
+        {"final_urls": ["https://example.com/a b"]},
     ]],
 ])
 async def test_create_search_campaign_refuses_a_bad_second_group(google, bad, problem):

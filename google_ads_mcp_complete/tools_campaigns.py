@@ -18,8 +18,8 @@ logger = structlog.get_logger(__name__)
 def _nonblank(text):
     if not text.strip():
         raise ValueError("must not be blank")
-    if text.splitlines() != [text]:
-        raise ValueError("must be one line")
+    if text.splitlines() != [text] or "\0" in text:
+        raise ValueError("must be one line of text")
     return text
 
 
@@ -74,7 +74,7 @@ _Micros = Annotated[int, Field(gt=0, le=2**63 - 1)]
 class _SearchAd(BaseModel, extra="forbid"):
     headlines: List[Annotated[str, Field(max_length=30)]]
     descriptions: List[Annotated[str, Field(max_length=90)]]
-    final_urls: List[Annotated[str, Field(pattern=r"^https?://[^\s/]\S*$")]]
+    final_urls: List[Annotated[str, Field(pattern=r"^(?i:https?)://[^\s/?#]\S*$")]]
     path1: Optional[str] = Field(None, max_length=15)
     path2: Optional[str] = Field(None, max_length=15)
 
@@ -223,9 +223,9 @@ def _search_operations(client, service, spec: _SearchCampaign):
             rsa = link.ad.responsive_search_ad
             rsa.headlines.extend([{"text": text} for text in ad.headlines])
             rsa.descriptions.extend([{"text": text} for text in ad.descriptions])
-            if ad.path1 is not None:
+            if ad.path1:
                 rsa.path1 = ad.path1
-            if ad.path2 is not None:
+            if ad.path2:
                 rsa.path2 = ad.path2
     return operations
 
@@ -260,30 +260,37 @@ class CampaignTools:
         request = client.get_type("MutateGoogleAdsRequest")
         request.customer_id = spec.customer_id
         request.validate_only = spec.validate_only
-        request.mutate_operations.extend(_search_operations(client, service, spec))
+        operations = _search_operations(client, service, spec)
+        request.mutate_operations.extend(operations)
         try:
             response = service.mutate(request=request)
         except GoogleAdsException as e:
-            return self.error_handler.format_error_response(e)
+            answer = self.error_handler.format_error_response(e)
+            if not spec.validate_only and any("internal_error" in error.error_code for error in e.failure.errors):
+                answer |= unclear("Google had an internal error or ran out of time")
+            return answer
         except Exception as e:  # a timeout or dropped connection says nothing about what Google did
             problem = f"No answer from Google ({type(e).__name__}: {e})"
             if spec.validate_only:
-                return {"success": False, "error": f"{problem}. Nothing was created, and nothing was validated"}
+                return {"success": False, "error": f"{problem}. Nothing was created, and the result of the check is unknown"}
             return unclear(problem)
 
         results = response.mutate_operation_responses
-        kinds = [r._pb.WhichOneof("response") for r in results]
-        created = [kind for r, kind in zip(results, kinds) if kind and getattr(r, kind).resource_name]
+        sent = [op._pb.WhichOneof("operation").removesuffix("_operation") for op in operations]
+        made = [
+            kind.removesuffix("_result") for r in results
+            if (kind := r._pb.WhichOneof("response")) and getattr(r, kind).resource_name
+        ]
         if spec.validate_only:
-            if created:
+            if made:
                 return unclear("Google returned new IDs for a validate_only request")
             return {
                 "success": True,
                 "validate_only": True,
                 "message": "Google validated the campaign. Nothing was created.",
             }
-        if len(created) != len(request.mutate_operations):
-            return unclear(f"Google returned {len(created)} of {len(request.mutate_operations)} new IDs")
+        if made != sent:
+            return unclear(f"Google's answer doesn't match the request ({len(made)} new IDs for {len(sent)} items)")
 
         group_ids = (resource_id(r.ad_group_result.resource_name) for r in results if "ad_group_result" in r)
         ad_ids = (resource_id(r.ad_group_ad_result.resource_name) for r in results if "ad_group_ad_result" in r)
