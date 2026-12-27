@@ -1,16 +1,233 @@
-"""Campaign management tools for Google Ads API v20."""
+"""Campaign management tools for Google Ads."""
 
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 from datetime import datetime, date
 import structlog
 
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 from google.protobuf.field_mask_pb2 import FieldMask
+from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_validator
 
-from .utils import currency_to_micros, micros_to_currency, parse_date
+from .tools_ads import _content_error
+from .utils import currency_to_micros, micros_to_currency, parse_date, resource_id
 
 logger = structlog.get_logger(__name__)
+
+
+def _nonblank(text):
+    if not text.strip():
+        raise ValueError("must not be blank")
+    if text.splitlines() != [text] or "\0" in text:
+        raise ValueError("must be one line of text")
+    return text
+
+
+def _keyword_text(text):
+    if len(text) > 80 or len(text.split()) > 10:
+        raise ValueError("must be at most 80 characters and 10 words")
+    return _nonblank(text)
+
+
+def _digits(value):
+    if not value.isascii() or not value.isdigit():
+        raise ValueError("must contain only digits")
+    return value
+
+
+def _campaign_date(value):
+    if parse_date(value).isoformat() != value:
+        raise ValueError("use YYYY-MM-DD")
+    return value
+
+
+class _Keyword(BaseModel, extra="forbid"):
+    text: Annotated[str, AfterValidator(_keyword_text)]
+    match_type: Literal["BROAD", "PHRASE", "EXACT"]
+
+    def key(self):
+        return " ".join(self.text.casefold().split()), self.match_type
+
+
+def _unique_keywords(words):
+    seen = set()
+    for word in words:
+        if word.key() in seen:
+            raise ValueError(f"duplicate keyword {word.text!r} ({word.match_type})")
+        seen.add(word.key())
+    return words
+
+
+def _check_not_blocked(keywords, negatives):
+    blocked = {word.key() for word in negatives}
+    for word in keywords:
+        if word.key() in blocked:
+            raise ValueError(f"keyword {word.text!r} ({word.match_type}) is also a negative keyword")
+
+
+_Keywords = Annotated[List[_Keyword], AfterValidator(_unique_keywords)]
+_ID = Annotated[str, AfterValidator(_digits)]
+_Date = Annotated[str, AfterValidator(_campaign_date)]
+_Micros = Annotated[int, Field(gt=0, le=2**63 - 1)]
+
+
+class _SearchAd(BaseModel, extra="forbid"):
+    headlines: List[Annotated[str, Field(max_length=30)]]
+    descriptions: List[Annotated[str, Field(max_length=90)]]
+    final_urls: List[Annotated[str, Field(pattern=r"^(?i:https?)://[^\s/?#:]\S*$")]]
+    path1: Optional[str] = Field(None, max_length=15)
+    path2: Optional[str] = Field(None, max_length=15)
+
+    @model_validator(mode="after")
+    def check_content(self):
+        if error := _content_error(self.headlines, self.descriptions, self.final_urls):
+            raise ValueError(error.removesuffix("; nothing changed"))
+        if self.path2 and not self.path1:
+            raise ValueError("path2 needs path1")
+        return self
+
+
+class _SearchGroup(BaseModel, extra="forbid"):
+    name: Annotated[str, AfterValidator(_nonblank)]
+    keywords: _Keywords = Field(min_length=1)
+    negative_keywords: _Keywords = Field(default_factory=list)
+    ads: List[_SearchAd] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_keywords(self):
+        _check_not_blocked(self.keywords, self.negative_keywords)
+        return self
+
+
+class _SearchCampaign(BaseModel, extra="forbid", strict=True):
+    customer_id: _ID
+    name: Annotated[str, AfterValidator(_nonblank)]
+    daily_budget_micros: _Micros
+    bidding: Literal["MAXIMIZE_CLICKS", "MAXIMIZE_CONVERSIONS"]
+    contains_eu_political_ads: bool
+    ad_groups: List[_SearchGroup] = Field(min_length=1)
+    max_cpc_micros: Optional[_Micros] = None
+    negative_keywords: Optional[_Keywords] = None
+    # An empty list would target everywhere, so leave these out for the defaults.
+    location_ids: Optional[Annotated[List[_ID], Field(min_length=1)]] = None
+    language_ids: Optional[Annotated[List[_ID], Field(min_length=1)]] = None
+    start_date: Optional[_Date] = None
+    end_date: Optional[_Date] = None
+    status: Literal["PAUSED", "ENABLED"] = "PAUSED"
+    validate_only: bool = False
+
+    @model_validator(mode="after")
+    def check_settings(self):
+        if self.max_cpc_micros is not None and self.bidding == "MAXIMIZE_CONVERSIONS":
+            raise ValueError("max_cpc_micros cannot be used with MAXIMIZE_CONVERSIONS")
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValueError("end_date is before start_date")
+        for group in self.ad_groups:
+            _check_not_blocked(group.keywords, self.negative_keywords or [])
+        return self
+
+
+def _search_operations(client, service, spec: _SearchCampaign):
+    operations = []
+    enums = client.enums
+
+    def create(kind):
+        op = client.get_type("MutateOperation")
+        operations.append(op)
+        return getattr(op, kind + "_operation").create
+
+    budget = create("campaign_budget")
+    budget.resource_name = service.campaign_budget_path(spec.customer_id, "-1")
+    budget.amount_micros = spec.daily_budget_micros
+    budget.explicitly_shared = False
+    budget.delivery_method = enums.BudgetDeliveryMethodEnum.STANDARD
+    budget.period = enums.BudgetPeriodEnum.DAILY
+
+    campaign = create("campaign")
+    campaign.resource_name = service.campaign_path(spec.customer_id, "-2")
+    campaign.campaign_budget = budget.resource_name
+    campaign.name = spec.name
+    campaign.status = enums.CampaignStatusEnum[spec.status]
+    campaign.advertising_channel_type = enums.AdvertisingChannelTypeEnum.SEARCH
+    eu = enums.EuPoliticalAdvertisingStatusEnum
+    campaign.contains_eu_political_advertising = (
+        eu.CONTAINS_EU_POLITICAL_ADVERTISING if spec.contains_eu_political_ads
+        else eu.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING
+    )
+    campaign.network_settings.target_google_search = True
+    campaign.network_settings.target_search_network = False
+    campaign.network_settings.target_partner_search_network = False
+    campaign.network_settings.target_content_network = False
+    campaign.geo_target_type_setting.positive_geo_target_type = enums.PositiveGeoTargetTypeEnum.PRESENCE
+    campaign.ai_max_setting.enable_ai_max = False
+    automation = enums.AssetAutomationTypeEnum
+    for kind in (automation.TEXT_ASSET_AUTOMATION, automation.FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION):
+        campaign.asset_automation_settings.append({
+            "asset_automation_type": kind,
+            "asset_automation_status": enums.AssetAutomationStatusEnum.OPTED_OUT,
+        })
+    if spec.bidding == "MAXIMIZE_CLICKS":
+        campaign.target_spend = client.get_type("TargetSpend")
+        if spec.max_cpc_micros is not None:
+            campaign.target_spend.cpc_bid_ceiling_micros = spec.max_cpc_micros
+    else:
+        campaign.maximize_conversions = client.get_type("MaximizeConversions")
+    if spec.start_date:
+        campaign.start_date_time = spec.start_date + " 00:00:00"
+    if spec.end_date:
+        campaign.end_date_time = spec.end_date + " 23:59:59"
+
+    def campaign_criterion():
+        criterion = create("campaign_criterion")
+        criterion.campaign = campaign.resource_name
+        return criterion
+
+    for location in (["2840"] if spec.location_ids is None else spec.location_ids):
+        campaign_criterion().location.geo_target_constant = service.geo_target_constant_path(location)
+    for language in (["1000"] if spec.language_ids is None else spec.language_ids):
+        campaign_criterion().language.language_constant = service.language_constant_path(language)
+    for word in spec.negative_keywords or []:
+        criterion = campaign_criterion()
+        criterion.negative = True
+        criterion.keyword.text = word.text
+        criterion.keyword.match_type = enums.KeywordMatchTypeEnum[word.match_type]
+
+    # Group operations by type, keeping parents ahead of all their children.
+    groups = []
+    for i, group in enumerate(spec.ad_groups, start=3):
+        parent = create("ad_group")
+        parent.resource_name = service.ad_group_path(spec.customer_id, str(-i))
+        parent.campaign = campaign.resource_name
+        parent.name = group.name
+        parent.type_ = enums.AdGroupTypeEnum.SEARCH_STANDARD
+        parent.status = enums.AdGroupStatusEnum.ENABLED
+        groups.append((parent.resource_name, group))
+
+    for parent_name, group in groups:
+        for negative, words in ((False, group.keywords), (True, group.negative_keywords)):
+            for word in words:
+                criterion = create("ad_group_criterion")
+                criterion.ad_group = parent_name
+                criterion.negative = negative
+                if not negative:  # Google refuses a status on a negative
+                    criterion.status = enums.AdGroupCriterionStatusEnum.ENABLED
+                criterion.keyword.text = word.text
+                criterion.keyword.match_type = enums.KeywordMatchTypeEnum[word.match_type]
+
+    for parent_name, group in groups:
+        for ad in group.ads:
+            link = create("ad_group_ad")
+            link.ad_group = parent_name
+            link.status = enums.AdGroupAdStatusEnum.ENABLED
+            link.ad.final_urls.extend(ad.final_urls)
+            rsa = link.ad.responsive_search_ad
+            rsa.headlines.extend([{"text": text} for text in ad.headlines])
+            rsa.descriptions.extend([{"text": text} for text in ad.descriptions])
+            if ad.path1:
+                rsa.path1 = ad.path1
+            if ad.path2:
+                rsa.path2 = ad.path2
+    return operations
 
 
 class CampaignTools:
@@ -19,6 +236,75 @@ class CampaignTools:
     def __init__(self, auth_manager, error_handler):
         self.auth_manager = auth_manager
         self.error_handler = error_handler
+
+    async def create_search_campaign(self, **settings) -> Dict[str, Any]:
+        """Create the budget, campaign and its contents atomically."""
+        try:
+            spec = _SearchCampaign(**settings)
+        except ValidationError as e:
+            error = e.errors()[0]
+            field = ".".join(map(str, error["loc"]))
+            reason = error["msg"].removeprefix("Value error, ")
+            return {"success": False, "error": f"{field} {reason}. Nothing was created".strip()}
+
+        def unclear(what):
+            return {
+                "success": False,
+                "may_have_been_created": True,
+                "error": f"{what}. The campaign may have been created: look for {spec.name!r} with list_campaigns "
+                "before trying again, and keep that name so Google refuses a second one",
+            }
+
+        client = self.auth_manager.get_client(spec.customer_id)
+        service = client.get_service("GoogleAdsService")
+        request = client.get_type("MutateGoogleAdsRequest")
+        request.customer_id = spec.customer_id
+        request.validate_only = spec.validate_only
+        operations = _search_operations(client, service, spec)
+        request.mutate_operations.extend(operations)
+        try:
+            response = service.mutate(request=request)
+        except GoogleAdsException as e:
+            answer = self.error_handler.format_error_response(e)
+            if not spec.validate_only and any("internal_error" in error.error_code for error in e.failure.errors):
+                answer |= unclear("Google had an internal error or ran out of time")
+            return answer
+        except Exception as e:  # a timeout or dropped connection says nothing about what Google did
+            problem = f"No answer from Google ({type(e).__name__}: {e})"
+            if spec.validate_only:
+                return {"success": False, "error": f"{problem}. Nothing was created, and the result of the check is unknown"}
+            return unclear(problem)
+
+        results = response.mutate_operation_responses
+        sent = [op._pb.WhichOneof("operation").removesuffix("_operation") for op in operations]
+        made = [
+            kind.removesuffix("_result") if (kind := r._pb.WhichOneof("response")) and getattr(r, kind).resource_name
+            else None for r in results
+        ]
+        if spec.validate_only:
+            if any(made):
+                return unclear("Google returned new IDs for a validate_only request")
+            return {
+                "success": True,
+                "validate_only": True,
+                "message": "Google validated the campaign. Nothing was created.",
+            }
+        if made != sent:
+            return unclear(f"Google's answer doesn't match the request ({len(made) - made.count(None)} new IDs for {len(sent)} items)")
+
+        group_ids = [resource_id(r.ad_group_result.resource_name) for r in results if "ad_group_result" in r]
+        # An ad's resource name ends in <ad group ID>~<ad ID>.
+        ads = [r.ad_group_ad_result.resource_name.split("/")[-1].split("~") for r in results if "ad_group_ad_result" in r]
+        return {
+            "success": True,
+            "campaign_id": resource_id(results[1].campaign_result.resource_name),
+            "budget_id": resource_id(results[0].campaign_budget_result.resource_name),
+            "status": spec.status,
+            "ad_groups": [
+                {"name": group.name, "ad_group_id": group_id, "ad_ids": [ad for parent, ad in ads if parent == group_id]}
+                for group, group_id in zip(spec.ad_groups, group_ids)
+            ],
+        }
         
     async def create_campaign(
         self,
