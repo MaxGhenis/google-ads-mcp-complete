@@ -224,6 +224,49 @@ async def get_keyword_performance(
 # =============================================================================
 
 @mcp.tool()
+async def create_search_campaign(
+    customer_id: str,
+    name: str,
+    daily_budget_micros: int,
+    bidding: str,
+    contains_eu_political_ads: bool,
+    ad_groups: List[Dict[str, Any]],
+    max_cpc_micros: Optional[int] = None,
+    negative_keywords: Optional[List[Dict[str, Any]]] = None,
+    location_ids: Optional[List[str]] = None,
+    language_ids: Optional[List[str]] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    status: str = "PAUSED",
+    validate_only: bool = False,
+) -> Dict[str, Any]:
+    """Create a Google Search campaign and all its contents in one transaction.
+
+    Give a positive daily budget in micros and choose MAXIMIZE_CLICKS (optional
+    max_cpc_micros) or MAXIMIZE_CONVERSIONS. Declare whether the campaign
+    contains EU political ads. The campaign starts PAUSED unless set to ENABLED.
+    All ad groups, keywords and ads start ENABLED.
+
+    Each ad group needs a name, keywords, ads and optionally negative_keywords.
+    Each keyword, including campaign and group negatives, needs text and
+    match_type (BROAD, PHRASE or EXACT). Each ad needs lists of headlines
+    (3-15, up to 30 characters each), descriptions (2-4, up to 90 each)
+    and final_urls. Optional path1 and path2 allow 15 characters each.
+
+    Targeting defaults to the US (2840) and English (1000). Use YYYY-MM-DD
+    for dates. Set validate_only to check with Google without creating anything.
+    """
+    tools = _get_tools()
+    return await tools["campaigns"].create_search_campaign(
+        customer_id=customer_id, name=name, daily_budget_micros=daily_budget_micros,
+        bidding=bidding, contains_eu_political_ads=contains_eu_political_ads, ad_groups=ad_groups,
+        max_cpc_micros=max_cpc_micros, negative_keywords=negative_keywords,
+        location_ids=location_ids, language_ids=language_ids, start_date=start_date,
+        end_date=end_date, status=status, validate_only=validate_only,
+    )
+
+
+@mcp.tool()
 async def list_campaigns(customer_id: str) -> Dict[str, Any]:
     """List all campaigns for an account."""
     tools = _get_tools()
