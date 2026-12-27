@@ -223,6 +223,33 @@ async def enable_campaign(
 
 
 @mcp.tool()
+async def update_campaign(
+    customer_id: str,
+    campaign_id: str,
+    name: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    validate_only: StrictBool = False,
+) -> dict[str, Any]:
+    """Change the campaign name or dates (YYYY-MM-DD). Give at least one field."""
+    tools = _get_tools()
+    return await tools["campaigns"].update_campaign(
+        customer_id, campaign_id, name, start_date, end_date, validate_only
+    )
+
+
+@mcp.tool()
+async def set_campaign_budget(
+    customer_id: str, campaign_id: str, daily_budget_micros: StrictInt, validate_only: StrictBool = False
+) -> dict[str, Any]:
+    """Replace a campaign's daily amount in micros. Shared budgets are refused."""
+    tools = _get_tools()
+    return await tools["campaigns"].set_campaign_budget(
+        customer_id, campaign_id, daily_budget_micros, validate_only
+    )
+
+
+@mcp.tool()
 async def list_ad_groups(customer_id: str, campaign_id: str | None = None) -> dict[str, Any]:
     """List ad groups, optionally filtered by campaign."""
     tools = _get_tools()

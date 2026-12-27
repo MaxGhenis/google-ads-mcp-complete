@@ -1130,5 +1130,5 @@ async def test_fields_named_in_queries_help_and_row_reads_exist_in_v26(google):
     assert {f"metrics.{name}" for name in names} <= set(selected)
     seen += len(names) + len(selected)
     assert seen > 500
-    assert {"campaign", "ad_group", "ad_group_ad", "ad_group_criterion", "metrics", "customer"} <= resources
+    assert {"campaign", "campaign_budget", "ad_group", "ad_group_ad", "ad_group_criterion", "metrics", "customer"} <= resources
     assert unknown == []

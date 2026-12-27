@@ -286,3 +286,51 @@ class CampaignTools(Tools):
                 "message": f"Campaign {campaign_id} updated successfully",
             },
         )
+
+    @checked
+    async def set_campaign_budget(
+        self, customer_id: ID, campaign_id: ID, daily_budget_micros: Micros, validate_only: bool
+    ):
+        client = self.auth_manager.get_client(customer_id)
+        service = client.get_service("GoogleAdsService")
+        rows = list(
+            service.search(
+                customer_id=customer_id,
+                query="SELECT campaign.id, campaign.campaign_budget, campaign_budget.id, "
+                "campaign_budget.amount_micros, campaign_budget.period, "
+                "campaign_budget.explicitly_shared, campaign_budget.reference_count "
+                f"FROM campaign WHERE campaign.id = {campaign_id}",
+            )
+        )
+        if len(rows) != 1 or str(rows[0].campaign.id) != campaign_id:
+            raise ValueError(f"Could not identify campaign {campaign_id} and its budget")
+        row = rows[0]
+        budget = row.campaign_budget
+        path = f"customers/{customer_id}/campaignBudgets/{budget.id}"
+        if not budget.id or row.campaign.campaign_budget != path:
+            raise ValueError(f"Could not identify the budget for campaign {campaign_id}")
+        if budget.explicitly_shared or budget.reference_count > 1:
+            users = service.search(
+                customer_id=customer_id,
+                query="SELECT campaign.id, campaign.name FROM campaign "
+                f"WHERE campaign.campaign_budget = '{path}'",
+            )
+            campaigns = ", ".join(f"{r.campaign.name} ({r.campaign.id})" for r in users)
+            raise ValueError(f"Budget {budget.id} is shared. Campaigns using it: {campaigns or 'unknown'}")
+        if budget.period.name != "DAILY" or "amount_micros" not in budget:
+            raise ValueError(f"Budget {budget.id} has no daily amount")
+        if "explicitly_shared" not in budget or budget.reference_count != 1:
+            raise ValueError(f"Could not verify exclusive use of budget {budget.id}")
+        amounts = {
+            "budget_id": str(budget.id),
+            "campaign_id": campaign_id,
+            "old_daily_budget_micros": budget.amount_micros,
+            "new_daily_budget_micros": daily_budget_micros,
+        }
+        result = self.update(
+            client, customer_id, validate_only, "CampaignBudget", "mutate_campaign_budgets",
+            path, {"amount_micros": daily_budget_micros}, amounts,
+        )
+        if validate_only and result["success"]:
+            result.update(amounts)
+        return result
