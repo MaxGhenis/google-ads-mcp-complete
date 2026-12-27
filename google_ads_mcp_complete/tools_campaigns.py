@@ -1,7 +1,9 @@
 """Campaign management tools for Google Ads."""
 
+import re
 from typing import Annotated, Any, Dict, List, Literal, Optional
 from datetime import datetime, date
+from urllib.parse import urlsplit
 import structlog
 
 from google.ads.googleads.client import GoogleAdsClient
@@ -10,7 +12,7 @@ from google.protobuf.field_mask_pb2 import FieldMask
 from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_validator
 
 from .tools_ads import _content_error
-from .utils import currency_to_micros, micros_to_currency, parse_date, resource_id
+from .utils import currency_to_micros, micros_to_currency, parse_date
 
 logger = structlog.get_logger(__name__)
 
@@ -33,6 +35,12 @@ def _digits(value):
     if not value.isascii() or not value.isdigit():
         raise ValueError("must contain only digits")
     return value
+
+
+def _web_address(url):
+    if re.search(r"[\s\x00-\x1f\x7f]", url) or not re.match("https?://", url, re.I) or not urlsplit(url).hostname:
+        raise ValueError("must be a web address starting with http:// or https://")
+    return url
 
 
 def _campaign_date(value):
@@ -74,7 +82,7 @@ _Micros = Annotated[int, Field(gt=0, le=2**63 - 1)]
 class _SearchAd(BaseModel, extra="forbid"):
     headlines: List[Annotated[str, Field(max_length=30)]]
     descriptions: List[Annotated[str, Field(max_length=90)]]
-    final_urls: List[Annotated[str, Field(pattern=r"^(?i:https?)://[^\s/?#:]\S*$")]]
+    final_urls: List[Annotated[str, AfterValidator(_web_address)]]
     path1: Optional[str] = Field(None, max_length=15)
     path2: Optional[str] = Field(None, max_length=15)
 
@@ -275,37 +283,47 @@ class CampaignTools:
                 return {"success": False, "error": f"{problem}. Nothing was created, and the result of the check is unknown"}
             return unclear(problem)
 
-        results = response.mutate_operation_responses
-        sent = [op._pb.WhichOneof("operation").removesuffix("_operation") for op in operations]
-        made = [
-            kind.removesuffix("_result") if (kind := r._pb.WhichOneof("response")) and getattr(r, kind).resource_name
-            else None for r in results
-        ]
+        # Each new item's kind and the end of its resource name: an ID, or <parent ID>~<ID>.
+        made = []
+        for result in response.mutate_operation_responses:
+            kind = result._pb.WhichOneof("response")
+            name = getattr(getattr(result, kind), "resource_name", "") if kind else ""
+            made.append((kind.removesuffix("_result"), name.split("/")[-1]) if name else None)
+        new = len(made) - made.count(None)
         if spec.validate_only:
-            if any(made):
+            if new:
                 return unclear("Google returned new IDs for a validate_only request")
             return {
                 "success": True,
                 "validate_only": True,
                 "message": "Google validated the campaign. Nothing was created.",
             }
-        if made != sent:
-            return unclear(f"Google's answer doesn't match the request ({len(made) - made.count(None)} new IDs for {len(sent)} items)")
 
-        group_ids = [resource_id(r.ad_group_result.resource_name) for r in results if "ad_group_result" in r]
-        # An ad's resource name ends in <ad group ID>~<ad ID>.
-        ads = [r.ad_group_ad_result.resource_name.split("/")[-1].split("~") for r in results if "ad_group_ad_result" in r]
+        sent = [op._pb.WhichOneof("operation").removesuffix("_operation") for op in operations]
+        mismatch = f"Google's answer doesn't match the request ({new} new IDs for {len(sent)} items)"
+        if [item and item[0] for item in made] != sent:
+            return unclear(mismatch)
+        ids = {kind: [end for k, end in made if k == kind] for kind in sent}
+        groups = [
+            {"name": group.name, "ad_group_id": group_id,
+             "ad_ids": [end.split("~")[1] for end in ids["ad_group_ad"] if re.fullmatch(rf"{group_id}~[0-9]+", end)]}
+            for group, group_id in zip(spec.ad_groups, ids["ad_group"]) if re.fullmatch("[0-9]+", group_id)
+        ]
+        [budget_id], [campaign_id] = ids["campaign_budget"], ids["campaign"]
+        if (
+            not re.fullmatch("[0-9]+ [0-9]+", f"{budget_id} {campaign_id}")
+            or any(len(set(ids[kind])) < len(ids[kind]) for kind in ("ad_group", "ad_group_ad"))
+            or [len(group["ad_ids"]) for group in groups] != [len(group.ads) for group in spec.ad_groups]
+        ):
+            return unclear(mismatch)
         return {
             "success": True,
-            "campaign_id": resource_id(results[1].campaign_result.resource_name),
-            "budget_id": resource_id(results[0].campaign_budget_result.resource_name),
+            "campaign_id": campaign_id,
+            "budget_id": budget_id,
             "status": spec.status,
-            "ad_groups": [
-                {"name": group.name, "ad_group_id": group_id, "ad_ids": [ad for parent, ad in ads if parent == group_id]}
-                for group, group_id in zip(spec.ad_groups, group_ids)
-            ],
+            "ad_groups": groups,
         }
-        
+
     async def create_campaign(
         self,
         customer_id: str,
