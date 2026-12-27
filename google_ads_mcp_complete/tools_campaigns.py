@@ -38,7 +38,7 @@ def _digits(value):
 
 
 def _web_address(url):
-    if " " in url or not url.isprintable() or not re.match("https?://", url, re.I) or not urlsplit(url).hostname:
+    if re.search(r"[\s\x00-\x1f\x7f]", url) or not re.match("https?://", url, re.I) or not urlsplit(url).hostname:
         raise ValueError("must be a web address starting with http:// or https://")
     return url
 
@@ -287,7 +287,7 @@ class CampaignTools:
         made = []
         for result in response.mutate_operation_responses:
             kind = result._pb.WhichOneof("response")
-            name = getattr(result, kind).resource_name if kind else ""
+            name = getattr(getattr(result, kind), "resource_name", "") if kind else ""
             made.append((kind.removesuffix("_result"), name.split("/")[-1]) if name else None)
         new = len(made) - made.count(None)
         if spec.validate_only:
@@ -312,6 +312,7 @@ class CampaignTools:
         [budget_id], [campaign_id] = ids["campaign_budget"], ids["campaign"]
         if (
             not re.fullmatch("[0-9]+ [0-9]+", f"{budget_id} {campaign_id}")
+            or any(len(set(ids[kind])) < len(ids[kind]) for kind in ("ad_group", "ad_group_ad"))
             or [len(group["ad_ids"]) for group in groups] != [len(group.ads) for group in spec.ad_groups]
         ):
             return unclear(mismatch)

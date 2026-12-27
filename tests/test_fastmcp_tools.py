@@ -763,10 +763,11 @@ async def test_create_search_campaign_checks_what_google_returned(google, monkey
 
 
 @pytest.mark.asyncio
-async def test_create_search_campaign_never_trusts_a_garbled_answer(google, monkeypatch):
+@pytest.mark.parametrize("ads_in_first_group", [1, 2])
+async def test_create_search_campaign_never_trusts_a_garbled_answer(google, monkeypatch, ads_in_first_group):
     """However one item of the answer is wrong, the caller is warned, not misled or left with a crash."""
     real = _campaign_response
-    settings = SEARCH | {"ad_groups": [SEARCH_GROUP | {"ads": [SEARCH_AD] * 2}, SEARCH_GROUP | {"name": "Other"}]}
+    settings = SEARCH | {"ad_groups": [SEARCH_GROUP | {"ads": [SEARCH_AD] * ads_in_first_group}, SEARCH_GROUP | {"name": "Other"}]}
     expected = await server.create_search_campaign(**settings)
     assert expected["success"]
     whole = real(google.requests[0]).mutate_operation_responses
@@ -785,11 +786,18 @@ async def test_create_search_campaign_never_trusts_a_garbled_answer(google, monk
         start, end = name.rsplit("/", 1)
         ends = [""] if "criterion" in kind else ["", "x", "~", f"~{end}", f"{end}~", f"{end}~~9", f"{end}~9", "9 9", "999~265", f".{end[1:]}", "٣"]
         garbled += [items[:i] + [(kind, start and f"{start}/{e}" if e else "")] + items[i + 1:] for e in ends]
+    garbled += [
+        items[:i] + [other] + items[i + 1:] for i, item in enumerate(items) for other in items
+        if other != item and (other[0] != item[0] or item[0] in ("ad_group_result", "ad_group_ad_result"))
+    ]
     for wrong in garbled:
         monkeypatch.setitem(globals(), "_campaign_response", lambda request: answer(wrong))
         result = await server.create_search_campaign(**settings)
         assert not result["success"] and result["may_have_been_created"], wrong
-    assert len(garbled) > 80
+    assert len(garbled) > 150
+    booked = MutateGoogleAdsResponse(mutate_operation_responses=[*whole, {"book_campaigns_result": {}}])
+    monkeypatch.setitem(globals(), "_campaign_response", lambda request: booked)
+    assert (await server.create_search_campaign(**settings))["may_have_been_created"]
 
 
 @pytest.mark.asyncio
@@ -823,7 +831,7 @@ async def test_create_search_campaign_reads_a_list_sent_as_text_as_that_list(goo
 
 @pytest.mark.asyncio
 async def test_create_search_campaign_allows_any_web_address_and_empty_paths(google):
-    ad = SEARCH_AD | {"final_urls": ["HTTPS://Example.com", "http://example.com/a?b#c"], "path1": "", "path2": ""}
+    ad = SEARCH_AD | {"final_urls": ["HTTPS://Example.com", "http://example.com/a?b#c", "https://example.org/کتاب\u200cها"], "path1": "", "path2": ""}
     assert (await server.create_search_campaign(**(SEARCH | {"ad_groups": [SEARCH_GROUP | {"ads": [ad]}]})))["success"]
     sent_ad = google.requests[0].mutate_operations[-1].ad_group_ad_operation.create.ad
     assert list(sent_ad.final_urls) == ad["final_urls"]
@@ -916,7 +924,8 @@ async def test_create_search_campaign_refuses_invalid_settings(google, bad, prob
         {"headlines": ["h1", "h2", "h" * 31]}, {"descriptions": ["d1", "d" * 91]},
         {"path1": "a" * 16}, {"path2": "b" * 16}, {"path2": "b"},
         {"final_urls": ["example.com"]}, {"final_urls": ["https://"]}, {"final_urls": ["https://?q=1"]}, {"final_urls": ["https://:443/a"]}, {"final_urls": ["https://user@:443/a"]},
-        {"final_urls": ["https://a.com/\0"]}, {"final_urls": ["https://a.com/\tb"]}, {"final_urls": ["https://[a/b"]},
+        {"final_urls": ["https://a.com/\0"]}, {"final_urls": ["https://a.com/\tb"]}, {"final_urls": ["https://a.com/\x7f"]}, {"final_urls": ["https://a.com/\u00a0b"]},
+        {"final_urls": ["https://[a/b"]},
         {"final_urls": ["ftp://a.com"]},
         {"final_urls": ["https://example.com/a b"]},
     ]],
