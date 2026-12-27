@@ -74,7 +74,7 @@ _Micros = Annotated[int, Field(gt=0, le=2**63 - 1)]
 class _SearchAd(BaseModel, extra="forbid"):
     headlines: List[Annotated[str, Field(max_length=30)]]
     descriptions: List[Annotated[str, Field(max_length=90)]]
-    final_urls: List[Annotated[str, Field(pattern=r"^(?i:https?)://[^\s/?#]\S*$")]]
+    final_urls: List[Annotated[str, Field(pattern=r"^(?i:https?)://[^\s/?#:]\S*$")]]
     path1: Optional[str] = Field(None, max_length=15)
     path2: Optional[str] = Field(None, max_length=15)
 
@@ -278,11 +278,11 @@ class CampaignTools:
         results = response.mutate_operation_responses
         sent = [op._pb.WhichOneof("operation").removesuffix("_operation") for op in operations]
         made = [
-            kind.removesuffix("_result") for r in results
-            if (kind := r._pb.WhichOneof("response")) and getattr(r, kind).resource_name
+            kind.removesuffix("_result") if (kind := r._pb.WhichOneof("response")) and getattr(r, kind).resource_name
+            else None for r in results
         ]
         if spec.validate_only:
-            if made:
+            if any(made):
                 return unclear("Google returned new IDs for a validate_only request")
             return {
                 "success": True,
@@ -290,18 +290,19 @@ class CampaignTools:
                 "message": "Google validated the campaign. Nothing was created.",
             }
         if made != sent:
-            return unclear(f"Google's answer doesn't match the request ({len(made)} new IDs for {len(sent)} items)")
+            return unclear(f"Google's answer doesn't match the request ({len(made) - made.count(None)} new IDs for {len(sent)} items)")
 
-        group_ids = (resource_id(r.ad_group_result.resource_name) for r in results if "ad_group_result" in r)
-        ad_ids = (resource_id(r.ad_group_ad_result.resource_name) for r in results if "ad_group_ad_result" in r)
+        group_ids = [resource_id(r.ad_group_result.resource_name) for r in results if "ad_group_result" in r]
+        # An ad's resource name ends in <ad group ID>~<ad ID>.
+        ads = [r.ad_group_ad_result.resource_name.split("/")[-1].split("~") for r in results if "ad_group_ad_result" in r]
         return {
             "success": True,
             "campaign_id": resource_id(results[1].campaign_result.resource_name),
             "budget_id": resource_id(results[0].campaign_budget_result.resource_name),
             "status": spec.status,
             "ad_groups": [
-                {"name": group.name, "ad_group_id": next(group_ids), "ad_ids": [next(ad_ids) for _ in group.ads]}
-                for group in spec.ad_groups
+                {"name": group.name, "ad_group_id": group_id, "ad_ids": [ad for parent, ad in ads if parent == group_id]}
+                for group, group_id in zip(spec.ad_groups, group_ids)
             ],
         }
         

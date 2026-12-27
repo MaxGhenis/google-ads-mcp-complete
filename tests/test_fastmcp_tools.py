@@ -737,10 +737,24 @@ async def test_create_search_campaign_checks_what_google_returned(google, monkey
     def blank(results):
         results[-1].ad_group_ad_result.resource_name = ""
 
-    for change, ids in [(lambda results: results.pop(), 6), (blank, 6), (swap, 7)]:
+    def extra(results):
+        results.insert(0, MutateOperationResponse())
+
+    for change, ids in [(lambda results: results.pop(), 6), (blank, 6), (swap, 7), (extra, 7)]:
         monkeypatch.setitem(globals(), "_campaign_response", changed(change))
         wrong = await server.create_search_campaign(**SEARCH)
         assert not wrong["success"] and wrong["may_have_been_created"] and f"{ids} new IDs for 7" in wrong["error"]
+
+    def ads_reversed(results):
+        results[8], results[9] = MutateOperationResponse(results[9]), MutateOperationResponse(results[8])
+        assert all("ad_group_ad_result" in results[i] for i in (8, 9)) and len(results) == 10
+
+    two = SEARCH | {"ad_groups": [SEARCH_GROUP, SEARCH_GROUP | {"name": "Other"}]}
+    monkeypatch.setitem(globals(), "_campaign_response", real)
+    expected = await server.create_search_campaign(**two)
+    monkeypatch.setitem(globals(), "_campaign_response", changed(ads_reversed))
+    assert await server.create_search_campaign(**two) == expected
+    assert [len(group["ad_ids"]) for group in expected["ad_groups"]] == [1, 1]
 
     # A check may answer with empty results; only an ID means something was made.
     monkeypatch.setitem(globals(), "_campaign_response", lambda request: MutateGoogleAdsResponse(
@@ -871,7 +885,8 @@ async def test_create_search_campaign_refuses_invalid_settings(google, bad, prob
         *BAD_CONTENT, {"final_urls": ["url"] * 21}, {"final_urls": None}, {"final_url": "url"},
         {"headlines": ["h1", "h2", "h" * 31]}, {"descriptions": ["d1", "d" * 91]},
         {"path1": "a" * 16}, {"path2": "b" * 16}, {"path2": "b"},
-        {"final_urls": ["example.com"]}, {"final_urls": ["https://"]}, {"final_urls": ["https://?q=1"]}, {"final_urls": ["ftp://a.com"]},
+        {"final_urls": ["example.com"]}, {"final_urls": ["https://"]}, {"final_urls": ["https://?q=1"]}, {"final_urls": ["https://:443/a"]},
+        {"final_urls": ["ftp://a.com"]},
         {"final_urls": ["https://example.com/a b"]},
     ]],
 ])
