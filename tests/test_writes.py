@@ -105,7 +105,9 @@ async def test_bid_and_match_defaults(google):
 async def test_write_refuses_bad_ids_and_non_boolean_checks_before_sending(google, tool, args):
     google.rows = [live_ad()]
     for invalid in [{"validate_only": 0}, *({k: "9~8"} for k in args if k.endswith("_id"))]:
-        for result in await both(tool, args | invalid, allow_tool_error=True):
+        direct, mcp = await both(tool, args | invalid, allow_tool_error=True)
+        assert direct["error_type"] == "ValidationError", direct
+        for result in direct, mcp:
             assert not result["success"] and result["error"], (tool, invalid)
     assert google.sent == google.queries == []
 
@@ -136,7 +138,9 @@ async def test_write_refuses_bad_ids_and_non_boolean_checks_before_sending(googl
       ]),
 ])
 async def test_bad_input_never_reaches_google(google, tool, args):
-    for result in await both(tool, args, allow_tool_error=True):
+    direct, mcp = await both(tool, args, allow_tool_error=True)
+    assert direct["error_type"] == "ValidationError", direct
+    for result in direct, mcp:
         assert not result["success"] and result["error"]
     assert google.sent == google.queries == []
 
