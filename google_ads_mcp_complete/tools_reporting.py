@@ -1,12 +1,10 @@
 """Reporting and analytics tools for Google Ads API."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-from google.ads.googleads.errors import GoogleAdsException
 from google.protobuf.json_format import MessageToDict
 
-from .utils import micros_to_currency
-
+from .utils import Tools, guarded, micros_to_currency
 
 # How to total a rate or average across campaigns: total the first part, then
 # divide by the total of the second.
@@ -21,7 +19,8 @@ WEIGHTED = {"conversions_from_interactions_rate": "interactions"}
 # Counts and amounts that add up across campaigns: every v26 metric except
 # rates, averages, scores, estimates and people or ads counted more than once.
 # The rest are named in "not_totaled".
-ADDITIVE = frozenset("""
+ADDITIVE = frozenset(
+    """
     active_view_audibility_measurable_impressions active_view_audible_impressions
     active_view_audible_thirty_seconds_impressions active_view_audible_two_seconds_impressions
     active_view_impressions active_view_measurable_cost_micros
@@ -73,7 +72,8 @@ ADDITIVE = frozenset("""
     view_through_conversions_from_location_asset_store_visits
     view_through_conversions_from_location_asset_website youtube_comments youtube_likes
     youtube_shares
-""".split())
+""".split()
+)
 
 
 def _format_metric(name: str, value: float) -> Any:
@@ -84,147 +84,130 @@ def _format_metric(name: str, value: float) -> Any:
     return value
 
 
-class ReportingTools:
-    """Reporting and analytics tools."""
-
-    def __init__(self, auth_manager, error_handler):
-        self.auth_manager = auth_manager
-        self.error_handler = error_handler
-
+class ReportingTools(Tools):
+    @guarded
     async def get_campaign_performance(
         self,
         customer_id: str,
-        campaign_id: Optional[str] = None,
+        campaign_id: str | None = None,
         date_range: str = "LAST_30_DAYS",
-        metrics: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
+        metrics: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Get campaign performance metrics."""
-        try:
-            client = self.auth_manager.get_client(customer_id)
-            googleads_service = client.get_service("GoogleAdsService")
+        client = self.auth_manager.get_client(customer_id)
+        googleads_service = client.get_service("GoogleAdsService")
 
-            # Default metrics if not specified
-            if not metrics:
-                metrics = [
-                    "clicks", "impressions", "cost_micros", "conversions",
-                    "ctr", "average_cpc", "conversions_from_interactions_rate", "cost_per_conversion"
-                ]
+        if not metrics:
+            metrics = [
+                "clicks",
+                "impressions",
+                "cost_micros",
+                "conversions",
+                "ctr",
+                "average_cpc",
+                "conversions_from_interactions_rate",
+                "cost_per_conversion",
+            ]
 
-            # Build metrics selection, with the parts the totals need
-            parts = [part for m in metrics for part in RATIOS.get(m, ())]
-            parts += [WEIGHTED[m] for m in metrics if m in WEIGHTED]
-            selected = list(dict.fromkeys([*metrics, *parts, "cost_micros"]))
-            metrics_fields = ", ".join([f"metrics.{m}" for m in selected])
+        # Build metrics selection, with the parts the totals need
+        parts = [part for m in metrics for part in RATIOS.get(m, ())]
+        parts += [WEIGHTED[m] for m in metrics if m in WEIGHTED]
+        selected = list(dict.fromkeys([*metrics, *parts, "cost_micros"]))
+        metrics_fields = ", ".join([f"metrics.{m}" for m in selected])
 
-            query = f"""
-                SELECT
-                    campaign.id,
-                    campaign.name,
-                    campaign.status,
-                    {metrics_fields}
-                FROM campaign
-                WHERE segments.date DURING {date_range}
-            """
+        query = f"""
+            SELECT
+                campaign.id,
+                campaign.name,
+                campaign.status,
+                {metrics_fields}
+            FROM campaign
+            WHERE segments.date DURING {date_range}
+        """
 
-            if campaign_id:
-                query += f" AND campaign.id = {campaign_id}"
+        if campaign_id:
+            query += f" AND campaign.id = {campaign_id}"
 
-            query += " ORDER BY metrics.cost_micros DESC"
+        query += " ORDER BY metrics.cost_micros DESC"
 
-            response = googleads_service.search(
-                customer_id=customer_id,
-                query=query,
-            )
+        response = googleads_service.search(
+            customer_id=customer_id,
+            query=query,
+        )
 
-            campaigns = []
-            sums = {m: 0 for m in selected if m in WEIGHTED or m in ADDITIVE}
+        campaigns = []
+        sums = {m: 0 for m in selected if m in WEIGHTED or m in ADDITIVE}
 
-            for row in response:
-                campaign_data = {
-                    "id": str(row.campaign.id),
-                    "name": row.campaign.name,
-                    "status": row.campaign.status.name,
-                    "metrics": {}
-                }
+        for row in response:
+            campaign_data = {
+                "id": str(row.campaign.id),
+                "name": row.campaign.name,
+                "status": row.campaign.status.name,
+                "metrics": {},
+            }
 
-                # Process each metric
-                for metric in metrics:
-                    campaign_data["metrics"][metric.replace("_micros", "")] = _format_metric(
-                        metric, getattr(row.metrics, metric)
-                    )
-                for metric in sums:
-                    weight = getattr(row.metrics, WEIGHTED[metric]) if metric in WEIGHTED else 1
-                    sums[metric] += getattr(row.metrics, metric) * weight
-
-                campaigns.append(campaign_data)
-
-            # Format totals
-            formatted_totals = {}
-            not_totaled = []
             for metric in metrics:
-                if metric in RATIOS or metric in WEIGHTED:
-                    top, bottom = RATIOS.get(metric) or (metric, WEIGHTED[metric])
-                    value = sums[top] / sums[bottom] if sums[bottom] else 0
-                elif metric in sums:
-                    value = sums[metric]
-                else:
-                    not_totaled.append(metric)
-                    continue
-                formatted_totals[metric.replace("_micros", "")] = _format_metric(metric, value)
+                campaign_data["metrics"][metric.replace("_micros", "")] = _format_metric(
+                    metric, getattr(row.metrics, metric)
+                )
+            for metric in sums:
+                weight = getattr(row.metrics, WEIGHTED[metric]) if metric in WEIGHTED else 1
+                sums[metric] += getattr(row.metrics, metric) * weight
 
-            return {
-                "success": True,
-                "date_range": date_range,
-                "campaigns": campaigns,
-                "total_metrics": formatted_totals,
-                "not_totaled": not_totaled,
-                "count": len(campaigns),
-            }
+            campaigns.append(campaign_data)
 
-        except GoogleAdsException as e:
-            return self.error_handler.format_error_response(e)
-        except Exception as e:
-            raise
+        formatted_totals = {}
+        not_totaled = []
+        for metric in metrics:
+            if metric in RATIOS or metric in WEIGHTED:
+                top, bottom = RATIOS.get(metric) or (metric, WEIGHTED[metric])
+                value = sums[top] / sums[bottom] if sums[bottom] else 0
+            elif metric in sums:
+                value = sums[metric]
+            else:
+                not_totaled.append(metric)
+                continue
+            formatted_totals[metric.replace("_micros", "")] = _format_metric(metric, value)
 
-    async def run_gaql_query(self, customer_id: str, query: str) -> Dict[str, Any]:
+        return {
+            "success": True,
+            "date_range": date_range,
+            "campaigns": campaigns,
+            "total_metrics": formatted_totals,
+            "not_totaled": not_totaled,
+            "count": len(campaigns),
+        }
+
+    @guarded
+    async def run_gaql_query(self, customer_id: str, query: str) -> dict[str, Any]:
         """Run custom GAQL queries."""
-        try:
-            client = self.auth_manager.get_client(customer_id)
-            googleads_service = client.get_service("GoogleAdsService")
+        client = self.auth_manager.get_client(customer_id)
+        googleads_service = client.get_service("GoogleAdsService")
 
-            # Clean up the query
-            query = query.strip()
-            if query.endswith(";"):
-                query = query[:-1]
+        query = query.strip()
+        if query.endswith(";"):
+            query = query[:-1]
 
-            # Use search_stream for large result sets
-            stream = googleads_service.search_stream(
-                customer_id=customer_id,
-                query=query,
-            )
+        stream = googleads_service.search_stream(
+            customer_id=customer_id,
+            query=query,
+        )
 
-            rows = []
-            field_paths = []
+        rows = []
+        field_paths = []
 
-            for batch in stream:
-                if not field_paths:
-                    field_paths = list(batch.field_mask.paths)
-                for row in batch.results:
-                    # MessageToDict only emits set fields, so each row contains
-                    # exactly what the query selected.
-                    rows.append(
-                        MessageToDict(row._pb, preserving_proto_field_name=True)
-                    )
+        for batch in stream:
+            if not field_paths:
+                field_paths = list(batch.field_mask.paths)
+            for row in batch.results:
+                # MessageToDict only emits set fields, so each row contains
+                # exactly what the query selected.
+                rows.append(MessageToDict(row._pb, preserving_proto_field_name=True))
 
-            return {
-                "success": True,
-                "query": query,
-                "rows": rows,
-                "row_count": len(rows),
-                "fields": field_paths,
-            }
-
-        except GoogleAdsException as e:
-            return self.error_handler.format_error_response(e)
-        except Exception as e:
-            raise
+        return {
+            "success": True,
+            "query": query,
+            "rows": rows,
+            "row_count": len(rows),
+            "fields": field_paths,
+        }

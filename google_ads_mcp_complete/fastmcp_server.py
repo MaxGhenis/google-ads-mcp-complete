@@ -1,8 +1,8 @@
-"""FastMCP-based server for Google Ads API - wraps existing tools."""
+"""Google Ads v26 over FastMCP stdio."""
 
 import os
-from typing import Any, Dict, List, Optional
 from pathlib import Path
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -10,10 +10,10 @@ from pydantic import StrictBool, StrictInt
 
 from .auth import GoogleAdsAuthManager
 from .error_handler import ErrorHandler
-from .tools_keywords import KeywordTools
-from .tools_campaigns import CampaignTools
 from .tools_ad_groups import AdGroupTools
 from .tools_ads import AdTools
+from .tools_campaigns import CampaignTools
+from .tools_keywords import KeywordTools
 from .tools_reporting import ReportingTools
 
 
@@ -31,177 +31,108 @@ class StrictFastMCP(FastMCP):
             known = tool.parameters["properties"]
             unknown = sorted(set(arguments) - set(known))
             if unknown:
-                raise ToolError(f"{name} has no {', '.join(unknown)}; it takes {', '.join(known)}. Nothing was run")
+                raise ToolError(
+                    f"{name} has no {', '.join(unknown)}; it takes {', '.join(known)}. Nothing was run"
+                )
             read = tool.fn_metadata.pre_parse_json(arguments)
             null = sorted(k for k, v in arguments.items() if v is not None and read[k] is None)
             if null:
-                raise ToolError(f'{", ".join(null)} can\'t be the text "null"; leave it out instead. Nothing was run')
+                raise ToolError(
+                    f'{", ".join(null)} can\'t be the text "null"; leave it out instead. Nothing was run'
+                )
         return await super().call_tool(name, arguments)
 
 
 mcp = StrictFastMCP(
     "google-ads-complete",
-    instructions="Use the target customer ID without dashes. One currency unit is 1,000,000 micros.",
+    instructions="Use the target customer ID without dashes. One currency unit is 1,000,000 micros. "
+    "Set validate_only to true to check a change without applying it. Verify uncertain outcomes before retrying.",
 )
 
-# Global instances
 _auth_manager = None
-_error_handler = None
-_keyword_tools = None
-_campaign_tools = None
-_ad_group_tools = None
-_ad_tools = None
-_reporting_tools = None
 
 
 def _get_tools():
-    """Initialize tools lazily."""
-    global _auth_manager, _error_handler, _keyword_tools, _campaign_tools
-    global _ad_group_tools, _ad_tools, _reporting_tools
-
+    global _auth_manager
     if _auth_manager is None:
-        config_path = os.environ.get("GOOGLE_ADS_CONFIG_PATH")
-        if config_path:
-            config_path = Path(config_path)
-        else:
-            # Check standard locations
-            for path in [
-                Path.home() / ".config" / "google-ads-mcp" / "config.json",
-                Path.home() / ".google-ads-mcp.json",
-            ]:
-                if path.exists():
-                    config_path = path
-                    break
-
-        _auth_manager = GoogleAdsAuthManager(config_path)
-        _error_handler = ErrorHandler()
-        _keyword_tools = KeywordTools(_auth_manager, _error_handler)
-        _campaign_tools = CampaignTools(_auth_manager, _error_handler)
-        _ad_group_tools = AdGroupTools(_auth_manager, _error_handler)
-        _ad_tools = AdTools(_auth_manager, _error_handler)
-        _reporting_tools = ReportingTools(_auth_manager, _error_handler)
-
-    return {
-        "keywords": _keyword_tools,
-        "campaigns": _campaign_tools,
-        "ad_groups": _ad_group_tools,
-        "ads": _ad_tools,
-        "reporting": _reporting_tools,
+        path = os.getenv("GOOGLE_ADS_CONFIG_PATH")
+        defaults = (Path.home() / ".config/google-ads-mcp/config.json", Path.home() / ".google-ads-mcp.json")
+        config = Path(path) if path else next((p for p in defaults if p.exists()), None)
+        _auth_manager = GoogleAdsAuthManager(config)
+    classes = {
+        "keywords": KeywordTools,
+        "campaigns": CampaignTools,
+        "ad_groups": AdGroupTools,
+        "ads": AdTools,
+        "reporting": ReportingTools,
     }
+    return {name: cls(_auth_manager, ErrorHandler()) for name, cls in classes.items()}
 
-
-# =============================================================================
-# KEYWORD TOOLS
-# =============================================================================
 
 @mcp.tool()
 async def add_keywords(
-    customer_id: str,
-    ad_group_id: str,
-    keywords: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Add keywords to an ad group.
-
-    Args:
-        customer_id: Google Ads customer ID (e.g., "9682183278")
-        ad_group_id: Target ad group ID
-        keywords: List of keyword dicts with "text" and optional "match_type" (BROAD/PHRASE/EXACT)
-
-    Example:
-        add_keywords(
-            customer_id="9682183278",
-            ad_group_id="197796293248",
-            keywords=[
-                {"text": "uk tax calculator", "match_type": "BROAD"},
-                {"text": "benefits calculator uk", "match_type": "BROAD"}
-            ]
-        )
-    """
+    customer_id: str, ad_group_id: str, keywords: list[dict[str, Any]], validate_only: StrictBool = False
+) -> dict[str, Any]:
+    """Add enabled keywords with text, optional match_type (BROAD by default, PHRASE or EXACT) and optional cpc_bid_micros."""
     tools = _get_tools()
-    return await tools["keywords"].add_keywords(customer_id, ad_group_id, keywords)
+    return await tools["keywords"].add_keywords(customer_id, ad_group_id, keywords, validate_only)
 
 
 @mcp.tool()
 async def add_negative_keywords(
     customer_id: str,
-    keywords: List[str],
-    campaign_id: Optional[str] = None,
-    ad_group_id: Optional[str] = None,
+    keywords: list[str],
+    campaign_id: str | None = None,
+    ad_group_id: str | None = None,
     match_type: str = "BROAD",
-) -> Dict[str, Any]:
-    """Add negative keywords at campaign or ad group level.
-
-    Args:
-        customer_id: Google Ads customer ID
-        keywords: List of keyword strings to add as negatives
-        campaign_id: Campaign ID (for campaign-level negatives)
-        ad_group_id: Ad group ID (for ad group-level negatives)
-        match_type: BROAD (blocks the words in any order), PHRASE or EXACT
-
-    Note: Provide either campaign_id OR ad_group_id, not both.
-    """
+    validate_only: StrictBool = False,
+) -> dict[str, Any]:
+    """Block words in one campaign or one ad group. Use BROAD, PHRASE or EXACT."""
     tools = _get_tools()
     return await tools["keywords"].add_negative_keywords(
-        customer_id, keywords, campaign_id, ad_group_id, match_type
+        customer_id, keywords, campaign_id, ad_group_id, match_type, validate_only
     )
 
 
 @mcp.tool()
 async def pause_keyword(
-    customer_id: str,
-    ad_group_id: str,
-    keyword_id: str,
-) -> Dict[str, Any]:
-    """Pause one keyword in an ad group.
-
-    Args:
-        customer_id: Google Ads customer ID
-        ad_group_id: Ad group that holds the keyword
-        keyword_id: Criterion ID of the keyword (ad_group_criterion.criterion_id)
-    """
+    customer_id: str, ad_group_id: str, keyword_id: str, validate_only: StrictBool = False
+) -> dict[str, Any]:
+    """Pause one keyword by its criterion ID in this ad group."""
     tools = _get_tools()
-    return await tools["keywords"].pause_keyword(customer_id, ad_group_id, keyword_id)
+    return await tools["keywords"].keyword_status(
+        customer_id, ad_group_id, keyword_id, "PAUSED", validate_only
+    )
+
+
+@mcp.tool()
+async def enable_keyword(
+    customer_id: str, ad_group_id: str, keyword_id: str, validate_only: StrictBool = False
+) -> dict[str, Any]:
+    """Enable one keyword by its criterion ID in this ad group."""
+    tools = _get_tools()
+    return await tools["keywords"].keyword_status(
+        customer_id, ad_group_id, keyword_id, "ENABLED", validate_only
+    )
 
 
 @mcp.tool()
 async def list_keywords(
-    customer_id: str,
-    ad_group_id: Optional[str] = None,
-    campaign_id: Optional[str] = None,
-) -> Dict[str, Any]:
-    """List keywords with performance data.
-
-    Args:
-        customer_id: Google Ads customer ID
-        ad_group_id: Filter by ad group (optional)
-        campaign_id: Filter by campaign (optional)
-    """
+    customer_id: str, ad_group_id: str | None = None, campaign_id: str | None = None
+) -> dict[str, Any]:
+    """List keywords and their last 30 days of performance."""
     tools = _get_tools()
     return await tools["keywords"].list_keywords(customer_id, ad_group_id, campaign_id)
 
 
 @mcp.tool()
 async def get_keyword_performance(
-    customer_id: str,
-    ad_group_id: Optional[str] = None,
-    date_range: str = "LAST_30_DAYS",
-) -> Dict[str, Any]:
-    """Get keyword performance with quality scores.
-
-    Args:
-        customer_id: Google Ads customer ID
-        ad_group_id: Filter by ad group (optional)
-        date_range: LAST_7_DAYS, LAST_30_DAYS, LAST_90_DAYS, etc.
-    """
+    customer_id: str, ad_group_id: str | None = None, date_range: str = "LAST_30_DAYS"
+) -> dict[str, Any]:
+    """Get keyword performance and quality scores for a date range such as LAST_30_DAYS."""
     tools = _get_tools()
-    return await tools["keywords"].get_keyword_performance(
-        customer_id, ad_group_id, date_range
-    )
+    return await tools["keywords"].get_keyword_performance(customer_id, ad_group_id, date_range)
 
-
-# =============================================================================
-# CAMPAIGN TOOLS
-# =============================================================================
 
 @mcp.tool()
 async def create_search_campaign(
@@ -210,16 +141,16 @@ async def create_search_campaign(
     daily_budget_micros: StrictInt,
     bidding: str,
     contains_eu_political_ads: StrictBool,
-    ad_groups: List[Dict[str, Any]],
-    max_cpc_micros: Optional[StrictInt] = None,
-    negative_keywords: Optional[List[Dict[str, Any]]] = None,
-    location_ids: Optional[List[str]] = None,
-    language_ids: Optional[List[str]] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
+    ad_groups: list[dict[str, Any]],
+    max_cpc_micros: StrictInt | None = None,
+    negative_keywords: list[dict[str, Any]] | None = None,
+    location_ids: list[str] | None = None,
+    language_ids: list[str] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     status: str = "PAUSED",
     validate_only: StrictBool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Create a Google Search campaign and all its contents in one transaction.
 
     Give a positive daily budget in micros and choose MAXIMIZE_CLICKS (optional
@@ -240,16 +171,25 @@ async def create_search_campaign(
     """
     tools = _get_tools()
     return await tools["campaigns"].create_search_campaign(
-        customer_id=customer_id, name=name, daily_budget_micros=daily_budget_micros,
-        bidding=bidding, contains_eu_political_ads=contains_eu_political_ads, ad_groups=ad_groups,
-        max_cpc_micros=max_cpc_micros, negative_keywords=negative_keywords,
-        location_ids=location_ids, language_ids=language_ids, start_date=start_date,
-        end_date=end_date, status=status, validate_only=validate_only,
+        customer_id=customer_id,
+        name=name,
+        daily_budget_micros=daily_budget_micros,
+        bidding=bidding,
+        contains_eu_political_ads=contains_eu_political_ads,
+        ad_groups=ad_groups,
+        max_cpc_micros=max_cpc_micros,
+        negative_keywords=negative_keywords,
+        location_ids=location_ids,
+        language_ids=language_ids,
+        start_date=start_date,
+        end_date=end_date,
+        status=status,
+        validate_only=validate_only,
     )
 
 
 @mcp.tool()
-async def list_campaigns(customer_id: str) -> Dict[str, Any]:
+async def list_campaigns(customer_id: str) -> dict[str, Any]:
     """List all campaigns for an account."""
     tools = _get_tools()
     return await tools["campaigns"].list_campaigns(customer_id)
@@ -257,40 +197,33 @@ async def list_campaigns(customer_id: str) -> Dict[str, Any]:
 
 @mcp.tool()
 async def get_campaign_performance(
-    customer_id: str,
-    campaign_id: Optional[str] = None,
-    date_range: str = "LAST_30_DAYS",
-) -> Dict[str, Any]:
+    customer_id: str, campaign_id: str | None = None, date_range: str = "LAST_30_DAYS"
+) -> dict[str, Any]:
     """Get campaign performance metrics."""
     tools = _get_tools()
-    return await tools["reporting"].get_campaign_performance(
-        customer_id, campaign_id, date_range
-    )
+    return await tools["reporting"].get_campaign_performance(customer_id, campaign_id, date_range)
 
 
 @mcp.tool()
-async def pause_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
+async def pause_campaign(
+    customer_id: str, campaign_id: str, validate_only: StrictBool = False
+) -> dict[str, Any]:
     """Pause a campaign."""
     tools = _get_tools()
-    return await tools["campaigns"].pause_campaign(customer_id, campaign_id)
+    return await tools["campaigns"].campaign_status(customer_id, campaign_id, "PAUSED", validate_only)
 
 
 @mcp.tool()
-async def enable_campaign(customer_id: str, campaign_id: str) -> Dict[str, Any]:
+async def enable_campaign(
+    customer_id: str, campaign_id: str, validate_only: StrictBool = False
+) -> dict[str, Any]:
     """Enable/resume a paused campaign."""
     tools = _get_tools()
-    return await tools["campaigns"].resume_campaign(customer_id, campaign_id)
+    return await tools["campaigns"].campaign_status(customer_id, campaign_id, "ENABLED", validate_only)
 
-
-# =============================================================================
-# AD GROUP TOOLS
-# =============================================================================
 
 @mcp.tool()
-async def list_ad_groups(
-    customer_id: str,
-    campaign_id: Optional[str] = None,
-) -> Dict[str, Any]:
+async def list_ad_groups(customer_id: str, campaign_id: str | None = None) -> dict[str, Any]:
     """List ad groups, optionally filtered by campaign."""
     tools = _get_tools()
     return await tools["ad_groups"].list_ad_groups(customer_id, campaign_id)
@@ -301,59 +234,42 @@ async def create_ad_group(
     customer_id: str,
     campaign_id: str,
     name: str,
-    cpc_bid_micros: int = 1000000,
-) -> Dict[str, Any]:
-    """Create a new ad group.
-
-    Args:
-        customer_id: Google Ads customer ID
-        campaign_id: Parent campaign ID
-        name: Ad group name
-        cpc_bid_micros: Default CPC bid in micros (1000000 = $1.00)
-    """
+    cpc_bid_micros: StrictInt = 1000000,
+    validate_only: StrictBool = False,
+) -> dict[str, Any]:
+    """Create an enabled search ad group. Supply a positive CPC bid in micros."""
     tools = _get_tools()
     return await tools["ad_groups"].create_ad_group(
-        customer_id, campaign_id, name, cpc_bid_micros
+        customer_id, campaign_id, name, cpc_bid_micros, validate_only
     )
 
 
 @mcp.tool()
-async def pause_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
+async def pause_ad_group(
+    customer_id: str, ad_group_id: str, validate_only: StrictBool = False
+) -> dict[str, Any]:
     """Pause an ad group."""
     tools = _get_tools()
-    return await tools["ad_groups"].update_ad_group(
-        customer_id, ad_group_id, status="PAUSED"
-    )
+    return await tools["ad_groups"].group_status(customer_id, ad_group_id, "PAUSED", validate_only)
 
 
 @mcp.tool()
-async def enable_ad_group(customer_id: str, ad_group_id: str) -> Dict[str, Any]:
+async def enable_ad_group(
+    customer_id: str, ad_group_id: str, validate_only: StrictBool = False
+) -> dict[str, Any]:
     """Enable an ad group."""
     tools = _get_tools()
-    return await tools["ad_groups"].update_ad_group(
-        customer_id, ad_group_id, status="ENABLED"
-    )
+    return await tools["ad_groups"].group_status(customer_id, ad_group_id, "ENABLED", validate_only)
 
-
-# =============================================================================
-# AD TOOLS
-# =============================================================================
 
 @mcp.tool()
 async def list_ads(
     customer_id: str,
-    ad_group_id: Optional[str] = None,
-    campaign_id: Optional[str] = None,
-    status: Optional[str] = None,
-) -> Dict[str, Any]:
-    """List ads with headlines, descriptions, final URLs, and statuses.
-
-    Args:
-        customer_id: Google Ads customer ID
-        ad_group_id: Filter by ad group (optional)
-        campaign_id: Filter by campaign (optional)
-        status: Filter by ad status: ENABLED, PAUSED, or REMOVED (optional)
-    """
+    ad_group_id: str | None = None,
+    campaign_id: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """List ads, optionally filtered by ad group, campaign or status (ENABLED, PAUSED or REMOVED)."""
     tools = _get_tools()
     return await tools["ads"].list_ads(customer_id, ad_group_id, campaign_id, status)
 
@@ -362,13 +278,14 @@ async def list_ads(
 async def create_responsive_search_ad(
     customer_id: str,
     ad_group_id: str,
-    headlines: List[str],
-    descriptions: List[str],
-    final_urls: List[str],
-    path1: Optional[str] = None,
-    path2: Optional[str] = None,
+    headlines: list[str],
+    descriptions: list[str],
+    final_urls: list[str],
+    path1: str | None = None,
+    path2: str | None = None,
     status: str = "PAUSED",
-) -> Dict[str, Any]:
+    validate_only: StrictBool = False,
+) -> dict[str, Any]:
     """Create a responsive search ad. It starts paused unless you ask for ENABLED.
 
     Args:
@@ -383,7 +300,7 @@ async def create_responsive_search_ad(
     """
     tools = _get_tools()
     return await tools["ads"].create_responsive_search_ad(
-        customer_id, ad_group_id, headlines, descriptions, final_urls, path1, path2, status
+        customer_id, ad_group_id, headlines, descriptions, final_urls, path1, path2, status, validate_only
     )
 
 
@@ -392,13 +309,14 @@ async def update_ad(
     customer_id: str,
     ad_group_id: str,
     ad_id: str,
-    headlines: Optional[List[str]] = None,
-    descriptions: Optional[List[str]] = None,
-    final_urls: Optional[List[str]] = None,
-    path1: Optional[str] = None,
-    path2: Optional[str] = None,
-    status: Optional[str] = None,
-) -> Dict[str, Any]:
+    headlines: list[str] | None = None,
+    descriptions: list[str] | None = None,
+    final_urls: list[str] | None = None,
+    path1: str | None = None,
+    path2: str | None = None,
+    status: str | None = None,
+    validate_only: StrictBool = False,
+) -> dict[str, Any]:
     """Update an existing ad's content, final URLs, or status.
 
     Only the provided fields change. Content and URL changes trigger ad
@@ -426,6 +344,7 @@ async def update_ad(
         path1,
         path2,
         status,
+        validate_only,
     )
 
 
@@ -435,8 +354,9 @@ async def pause_asset_link(
     level: str,
     asset_id: str,
     field_type: str,
-    parent_id: Optional[str] = None,
-) -> Dict[str, Any]:
+    parent_id: str | None = None,
+    validate_only: StrictBool = False,
+) -> dict[str, Any]:
     """Stop one sitelink, callout or other asset from showing at one level.
 
     Args:
@@ -448,37 +368,19 @@ async def pause_asset_link(
     """
     tools = _get_tools()
     return await tools["ads"].pause_asset_link(
-        customer_id, level, asset_id, field_type, parent_id
+        customer_id, level, asset_id, field_type, parent_id, validate_only
     )
 
 
-# =============================================================================
-# REPORTING TOOLS
-# =============================================================================
-
 @mcp.tool()
-async def execute_gaql(
-    customer_id: str,
-    query: str,
-) -> Dict[str, Any]:
-    """Execute a Google Ads Query Language (GAQL) query.
-
-    Use for any custom reporting or data retrieval.
-
-    Example queries:
-    - Campaigns: SELECT campaign.id, campaign.name, campaign.status FROM campaign
-    - Keywords: SELECT ad_group_criterion.keyword.text, metrics.clicks FROM keyword_view
-    - Geography: SELECT geographic_view.country_criterion_id, metrics.cost_micros FROM geographic_view
-    """
+async def execute_gaql(customer_id: str, query: str) -> dict[str, Any]:
+    """Run a Google Ads Query Language SELECT query and return the selected fields."""
     tools = _get_tools()
     return await tools["reporting"].run_gaql_query(customer_id, query)
 
 
 @mcp.tool()
-async def get_account_overview(
-    customer_id: str,
-    date_range: str = "LAST_30_DAYS",
-) -> Dict[str, Any]:
+async def get_account_overview(customer_id: str, date_range: str = "LAST_30_DAYS") -> dict[str, Any]:
     """Get high-level account performance overview."""
     tools = _get_tools()
     return await tools["reporting"].run_gaql_query(
