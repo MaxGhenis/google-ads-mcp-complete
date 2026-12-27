@@ -1132,3 +1132,20 @@ async def test_fields_named_in_queries_help_and_row_reads_exist_in_v26(google):
     assert seen > 500
     assert {"campaign", "campaign_budget", "ad_group", "ad_group_ad", "ad_group_criterion", "metrics", "customer"} <= resources
     assert unknown == []
+
+
+@pytest.mark.asyncio
+async def test_list_keywords_asks_only_for_what_google_offers(google):
+    """Google refuses metrics and dates on ad_group_criterion, which the stand-in can't know."""
+    google.rows = [GoogleAdsRow(
+        ad_group_criterion={"criterion_id": 7, "negative": True, "status": "ENABLED",
+                            "keyword": {"text": "jobs", "match_type": "PHRASE"}},
+        ad_group={"id": int(GROUP), "name": "g"}, campaign={"id": int(CAMPAIGN), "name": "c"},
+    )]
+    result = await server.list_keywords(CUSTOMER, GROUP, CAMPAIGN)
+    [query] = google.queries
+    assert "metrics." not in query and "segments." not in query and "status != REMOVED" in query
+    assert f"ad_group.id = {GROUP}" in query and f"campaign.id = {CAMPAIGN}" in query
+    [word] = result["keywords"]
+    assert (word["keyword_id"], word["text"], word["match_type"], word["negative"]) == ("7", "jobs", "PHRASE", True)
+    assert "metrics" not in word and result["count"] == 1

@@ -120,7 +120,7 @@ async def enable_keyword(
 async def list_keywords(
     customer_id: str, ad_group_id: str | None = None, campaign_id: str | None = None
 ) -> dict[str, Any]:
-    """List keywords and their last 30 days of performance."""
+    """List keywords and negative keywords. For results, use get_keyword_performance."""
     tools = _get_tools()
     return await tools["keywords"].list_keywords(customer_id, ad_group_id, campaign_id)
 

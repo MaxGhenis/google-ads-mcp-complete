@@ -54,7 +54,7 @@ class KeywordTools(Tools):
     async def list_keywords(
         self, customer_id: str, ad_group_id: str | None = None, campaign_id: str | None = None
     ) -> dict[str, Any]:
-        """List keywords with performance data."""
+        """List keywords and negative keywords. Google offers no metrics here."""
         client = self.auth_manager.get_client(customer_id)
         googleads_service = client.get_service("GoogleAdsService")
 
@@ -69,13 +69,9 @@ class KeywordTools(Tools):
                 ad_group.id,
                 ad_group.name,
                 campaign.id,
-                campaign.name,
-                metrics.clicks,
-                metrics.impressions,
-                metrics.cost_micros,
-                metrics.conversions
+                campaign.name
             FROM ad_group_criterion
-            WHERE ad_group_criterion.type = KEYWORD
+            WHERE ad_group_criterion.type = KEYWORD AND ad_group_criterion.status != REMOVED
         """
 
         conditions = []
@@ -86,8 +82,6 @@ class KeywordTools(Tools):
 
         if conditions:
             query += " AND " + " AND ".join(conditions)
-
-        query += " AND segments.date DURING LAST_30_DAYS"
 
         response = googleads_service.search(customer_id=customer_id, query=query)
 
@@ -105,14 +99,6 @@ class KeywordTools(Tools):
                 "campaign_id": str(row.campaign.id),
                 "campaign_name": str(row.campaign.name),
             }
-
-            if hasattr(row, "metrics"):
-                keyword_data["metrics"] = {
-                    "clicks": int(row.metrics.clicks),
-                    "impressions": int(row.metrics.impressions),
-                    "cost": micros_to_currency(row.metrics.cost_micros),
-                    "conversions": float(row.metrics.conversions),
-                }
 
             keywords.append(keyword_data)
 

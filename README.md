@@ -53,7 +53,7 @@ micros. Budget and bid inputs are positive integers in micros.
 | `create_ad_group` | Create an enabled search ad group. The default bid is 1,000,000 micros. |
 | `pause_ad_group` | Pause an ad group. |
 | `enable_ad_group` | Enable an ad group. |
-| `list_keywords` | List keywords and their last 30 days of metrics. |
+| `list_keywords` | List keywords and negative keywords, without metrics. |
 | `get_keyword_performance` | Show keyword performance and quality scores. |
 | `add_keywords` | Add enabled keywords with optional match types and bids. |
 | `add_negative_keywords` | Block words in one campaign or one ad group. |
