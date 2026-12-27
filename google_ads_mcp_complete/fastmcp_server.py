@@ -1,18 +1,12 @@
 """FastMCP-based server for Google Ads API - wraps existing tools."""
 
 import os
-import sys
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
-import structlog
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import StrictBool, StrictInt
-
-# stdout carries the MCP JSON-RPC protocol; structlog must write to stderr or
-# log lines (auth, tool activity) corrupt protocol messages.
-structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
 
 from .auth import GoogleAdsAuthManager
 from .error_handler import ErrorHandler
@@ -45,24 +39,9 @@ class StrictFastMCP(FastMCP):
         return await super().call_tool(name, arguments)
 
 
-# Initialize FastMCP server
 mcp = StrictFastMCP(
     "google-ads-complete",
-    instructions="""Google Ads MCP Server with COMPLETE read AND write capabilities.
-
-This server provides comprehensive tools to manage Google Ads accounts:
-- Campaign management (create, pause, enable, delete)
-- Ad group management
-- Keyword management (add, remove, update bids)
-- Ad creation (responsive search ads)
-- Reporting and analytics
-- Geographic targeting
-
-IMPORTANT:
-- customer_id: Use 9682183278 for PolicyEngine
-- login_customer_id: Use 8928125449 (MCC account)
-- Budget amounts are in MICROS (1,000,000 = $1.00)
-""",
+    instructions="Use the target customer ID without dashes. One currency unit is 1,000,000 micros.",
 )
 
 # Global instances

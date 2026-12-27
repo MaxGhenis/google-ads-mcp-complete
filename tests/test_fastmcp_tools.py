@@ -327,15 +327,6 @@ async def test_every_tool_refuses_an_argument_it_does_not_have(google):
     assert google.sent == google.queries == []
 
 
-def test_the_older_server_offers_match_type_for_blocked_words():
-    from google_ads_mcp_complete.tools_complete import GoogleAdsTools as Older
-
-    for name, setting in Older(None, None)._tools_registry.items():
-        taken = set(inspect.signature(setting["handler"]).parameters)
-        assert set(setting["parameters"]) <= taken, name
-    assert "match_type" in Older(None, None)._tools_registry["add_negative_keywords"]["parameters"]
-
-
 def test_a_rejected_query_returns_googles_message_as_plain_json():
     from google.ads.googleads.errors import GoogleAdsException
     from google.ads.googleads.v26.errors.types.errors import GoogleAdsFailure
@@ -466,7 +457,7 @@ async def test_an_update_without_a_usable_change_is_refused(google, change):
 
 @pytest.mark.asyncio
 async def test_pausing_an_ad_still_returns_its_resource_name(sent):
-    result = await server._get_tools()["ads"].pause_ad(CUSTOMER, GROUP, ITEM)
+    result = await server.update_ad(CUSTOMER, GROUP, ITEM, status="PAUSED")
     assert result["resource_name"] == result["resource_names"][0]
     assert sent[0][1][0].update.resource_name == f"customers/{CUSTOMER}/adGroupAds/{GROUP}~{ITEM}"
 
@@ -509,12 +500,9 @@ async def test_campaign_dates_use_v26_fields(google):
 
 @pytest.mark.asyncio
 async def test_new_campaign_dates_use_v26_fields(google):
-    tools = server._get_tools()["campaigns"]
-    result = await tools.create_campaign(
-        CUSTOMER, "c", 1.0, "SEARCH", "MANUAL_CPC", start_date="2027-01-02", end_date="2027-02-03"
-    )
+    result = await server.create_search_campaign(**SEARCH, start_date="2027-01-02", end_date="2027-02-03")
     assert result["success"], result
-    campaign = google.sent[-1][1][0].create
+    campaign = google.sent[-1][1][1].campaign_operation.create
     assert campaign.start_date_time == "2027-01-02 00:00:00"
     assert campaign.end_date_time == "2027-02-03 23:59:59"
 
@@ -1089,14 +1077,13 @@ def _named_in(tree):
 def test_fields_named_in_queries_help_and_row_reads_exist_in_v26():
     from google_ads_mcp_complete.tools_reporting import RATIOS, WEIGHTED
 
-    unknown, seen = [], 0
+    unknown, resources = [], set()
     for file in sorted(Path(server.__file__).parent.glob("*.py")):
         for parts, query in _named_in(ast.parse(file.read_text())):
-            seen += 1
-            # list_extensions in the older server reads a table Google removed. Renaming can't fix that.
-            if _missing(parts, query) and parts[0] != "extension_feed_item":
+            resources.add(parts[0])
+            if _missing(parts, query):
                 unknown.append((file.name, ".".join(parts)))
     names = {*RATIOS, *WEIGHTED, *WEIGHTED.values(), *(part for pair in RATIOS.values() for part in pair)}
     unknown += [name for name in names if _missing(["metrics", name])]
-    assert seen > 500
+    assert {"campaign", "ad_group", "ad_group_ad", "ad_group_criterion", "metrics", "customer"} <= resources
     assert unknown == []
