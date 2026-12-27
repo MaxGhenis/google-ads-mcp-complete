@@ -21,8 +21,14 @@ class GoogleAdsAuthManager:
     def __init__(self, config_path: Path | None = None):
         self.config = json.loads(config_path.read_text()) if config_path and config_path.exists() else {}
         for key in (
-            "client_id", "client_secret", "refresh_token", "developer_token",
-            "login_customer_id", "linked_customer_id", "service_account_path", "impersonated_email",
+            "client_id",
+            "client_secret",
+            "refresh_token",
+            "developer_token",
+            "login_customer_id",
+            "linked_customer_id",
+            "service_account_path",
+            "impersonated_email",
         ):
             if value := os.getenv("GOOGLE_ADS_" + key.upper()):
                 self.config[key] = value
@@ -36,7 +42,8 @@ class GoogleAdsAuthManager:
         if missing:
             raise AuthenticationError(f"Missing OAuth credentials: {missing}")
         credentials = Credentials(
-            token=None, token_uri="https://oauth2.googleapis.com/token",
+            token=None,
+            token_uri="https://oauth2.googleapis.com/token",
             **{key: self.config[key] for key in keys},
         )
         credentials.refresh(Request())
@@ -44,11 +51,14 @@ class GoogleAdsAuthManager:
 
     def _get_service_account_credentials(self):
         credentials = service_account.Credentials.from_service_account_file(
-            self.config["service_account_path"], scopes=SCOPES,
+            self.config["service_account_path"],
+            scopes=SCOPES,
         )
         if email := self.config.get("impersonated_email"):
             return impersonated_credentials.Credentials(
-                source_credentials=credentials, target_principal=email, target_scopes=SCOPES,
+                source_credentials=credentials,
+                target_principal=email,
+                target_scopes=SCOPES,
             )
         return credentials
 
@@ -58,7 +68,8 @@ class GoogleAdsAuthManager:
             linked = self.config.get("linked_customer_id")
             self._client_cache[login] = GoogleAdsClient(
                 credentials=self._get_service_account_credentials()
-                if self.config.get("service_account_path") else self._get_oauth_credentials(),
+                if self.config.get("service_account_path")
+                else self._get_oauth_credentials(),
                 developer_token=self.config["developer_token"],
                 login_customer_id=login,
                 linked_customer_id=str(linked).replace("-", "") if linked else None,

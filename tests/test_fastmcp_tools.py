@@ -113,6 +113,7 @@ class FakeService:
 
         def call(*args, **kwargs):
             if method in ("search", "search_stream"):
+                self.client.targets.append(kwargs["customer_id"])
                 self.client.queries.append(kwargs["query"])
                 fields = _selected(kwargs["query"])
                 rows = [_only(fields, row) for row in self.client.rows]
@@ -142,7 +143,7 @@ class FakeClient:
     def __init__(self):
         real = GoogleAdsClient(AnonymousCredentials(), developer_token="x", use_proto_plus=True)
         self.enums, self.get_type, self.copy_from = real.enums, real.get_type, real.copy_from
-        self.sent, self.queries, self.rows = [], [], []
+        self.sent, self.queries, self.rows, self.targets = [], [], [], []
         self.requests, self.rejection = [], None
 
     def get_service(self, name, *args, **kwargs):

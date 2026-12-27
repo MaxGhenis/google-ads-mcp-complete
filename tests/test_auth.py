@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
+from test_fastmcp_tools import CUSTOMER, FakeClient, server
 
 from google_ads_mcp_complete import auth
-from test_fastmcp_tools import CUSTOMER, FakeClient, server
 
 
 @pytest.mark.asyncio
@@ -35,18 +35,18 @@ async def test_config_login_is_separate_from_target(monkeypatch, manager, overri
         return client
     monkeypatch.setattr(auth, "GoogleAdsClient", build)
     monkeypatch.setattr(auth.GoogleAdsAuthManager, "_get_oauth_credentials", lambda self: None)
-    args = {"customer_id": CUSTOMER, "campaign_id": "1"}
+    args = {"customer_id": CUSTOMER}
     for direct in [True, False]:
         monkeypatch.setattr(server, "_auth_manager", None)
         if direct:
-            assert (await server.pause_campaign(**args))["success"]
+            assert (await server.list_campaigns(**args))["success"]
         else:
             async with create_connected_server_and_client_session(server.mcp._mcp_server) as session:
-                reply = await session.call_tool("pause_campaign", args)
+                reply = await session.call_tool("list_campaigns", args)
                 assert not reply.isError and json.loads(reply.content[0].text)["success"]
         options = made[-1]
         assert options["login_customer_id"] == expected
         assert options["linked_customer_id"] == "123456"
         assert options["version"] == "v26" and options["use_proto_plus"]
-        assert client.sent[-1][1][0].update.resource_name == f"customers/{CUSTOMER}/campaigns/1"
+        assert client.targets[-1] == CUSTOMER
     assert len(made) == 2
