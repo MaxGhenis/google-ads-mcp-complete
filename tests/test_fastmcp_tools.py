@@ -70,7 +70,9 @@ def _selected(query):
 def _only(fields, row):
     """The row with just these fields filled in, as Google returns it."""
     answer = GoogleAdsRow()
-    FieldMask(paths=fields).MergeMessage(GoogleAdsRow.pb(row), GoogleAdsRow.pb(answer))
+    # GAQL uses type, the Python v26 descriptors use type_.
+    paths = [path + "_" if path.endswith(".type") else path for path in fields]
+    FieldMask(paths=paths).MergeMessage(GoogleAdsRow.pb(row), GoogleAdsRow.pb(answer))
     return answer
 
 
@@ -82,12 +84,16 @@ def _campaign_response(request):
         operation = op._pb.WhichOneof("operation")
         kind = operation.removesuffix("_operation")
         new = getattr(op, operation).create
-        if kind == "ad_group":
+        if kind in ("campaign", "ad_group"):
             groups[new.resource_name] = i
         if kind == "ad_group_ad":
             path = f"customers/{request.customer_id}/adGroupAds/{groups[new.ad_group]}~{i}"
+        elif kind == "campaign_criterion":
+            path = f"customers/{request.customer_id}/campaignCriteria/{groups[new.campaign]}~{i}"
+        elif kind == "ad_group_criterion":
+            path = f"customers/{request.customer_id}/adGroupCriteria/{groups[new.ad_group]}~{i}"
         else:
-            path = new.resource_name.rsplit("/", 1)[0] + f"/{i}" if new.resource_name else f"criteria/{i}"
+            path = new.resource_name.rsplit("/", 1)[0] + f"/{i}"
         results.append({f"{kind}_result": {"resource_name": path}})
     return MutateGoogleAdsResponse(mutate_operation_responses=results)
 
@@ -113,27 +119,54 @@ class FakeService:
 
         def call(*args, **kwargs):
             if method in ("search", "search_stream"):
+                self.client.targets.append(kwargs["customer_id"])
                 self.client.queries.append(kwargs["query"])
                 fields = _selected(kwargs["query"])
-                rows = [_only(fields, row) for row in self.client.rows]
+                if self.client.read_error:
+                    raise self.client.read_error
+                rows = self.client.responses.pop(0) if self.client.responses else self.client.rows
+                rows = [_only(fields, row) for row in rows]
                 batch = SimpleNamespace(results=rows, field_mask=FieldMask(paths=fields))
                 return rows if method == "search" else [batch]
-            if method == "mutate" and "request" in kwargs:
-                request = kwargs["request"]
-                self.client.requests.append(request)
-                self.client.sent.append((method, list(request.mutate_operations)))
-                if self.client.rejection:
-                    raise self.client.rejection
-                return _campaign_response(request)
-            operations = list(kwargs.get("operations") or kwargs["mutate_operations"])
-            self.client.sent.append((method, operations))
+            inspect.signature(real).bind(None, **kwargs)
+            assert kwargs["retry"] is None
+            request = kwargs["request"]
+            request_type = "MutateGoogleAds" if method == "mutate" else method.title().replace("_", "")
+            assert type(request).__name__ == request_type + "Request"
+            assert not request.partial_failure
+            ops = list(request.mutate_operations if method == "mutate" else request.operations)
+            self.client.requests.append(request)
+            self.client.sent.append((method, ops))
+            if self.client.rejection:
+                raise self.client.rejection
+            response = self.client.get_type(request_type + "Response")
             if method == "mutate":
-                return MutateGoogleAdsResponse(mutate_operation_responses=[
-                    {"ad_group_ad_result": {"resource_name": f"customers/{CUSTOMER}/adGroupAds/{GROUP}~{ITEM}"}},
-                    {"ad_result": {"resource_name": f"customers/{CUSTOMER}/ads/{ITEM}"}},
-                ])
-            names = [f"customers/{CUSTOMER}/things/{GROUP}~{90 + i}" for i in range(len(operations))]
-            return SimpleNamespace(results=[SimpleNamespace(resource_name=n) for n in names])
+                if "campaign_budget_operation" in ops[0]:
+                    response = _campaign_response(request)
+                elif not request.validate_only:
+                    for op in ops:
+                        key = op._pb.WhichOneof("operation")
+                        name = getattr(op, key).update.resource_name
+                        response.mutate_operation_responses.append({
+                            key.replace("_operation", "_result"): {"resource_name": name}
+                        })
+            elif not request.validate_only:
+                for i, op in enumerate(ops, 90):
+                    if "update" in op:
+                        name = op.update.resource_name
+                    else:
+                        root = f"customers/{request.customer_id}"
+                        if method == "mutate_ad_groups":
+                            name = f"{root}/adGroups/{i}"
+                        elif method == "mutate_campaign_criteria":
+                            name = f"{root}/campaignCriteria/{op.create.campaign.split('/')[-1]}~{i}"
+                        else:
+                            resource = "adGroupAds" if method == "mutate_ad_group_ads" else "adGroupCriteria"
+                            name = f"{root}/{resource}/{op.create.ad_group.split('/')[-1]}~{i}"
+                    response.results.append({"resource_name": name})
+            if self.client.corrupt:
+                self.client.corrupt(response)
+            return response
 
         return call
 
@@ -142,8 +175,9 @@ class FakeClient:
     def __init__(self):
         real = GoogleAdsClient(AnonymousCredentials(), developer_token="x", use_proto_plus=True)
         self.enums, self.get_type, self.copy_from = real.enums, real.get_type, real.copy_from
-        self.sent, self.queries, self.rows = [], [], []
+        self.sent, self.queries, self.rows, self.targets = [], [], [], []
         self.requests, self.rejection = [], None
+        self.responses, self.read_error, self.corrupt = [], None, None
 
     def get_service(self, name, *args, **kwargs):
         return FakeService(self, name)
@@ -327,15 +361,6 @@ async def test_every_tool_refuses_an_argument_it_does_not_have(google):
     assert google.sent == google.queries == []
 
 
-def test_the_older_server_offers_match_type_for_blocked_words():
-    from google_ads_mcp_complete.tools_complete import GoogleAdsTools as Older
-
-    for name, setting in Older(None, None)._tools_registry.items():
-        taken = set(inspect.signature(setting["handler"]).parameters)
-        assert set(setting["parameters"]) <= taken, name
-    assert "match_type" in Older(None, None)._tools_registry["add_negative_keywords"]["parameters"]
-
-
 def test_a_rejected_query_returns_googles_message_as_plain_json():
     from google.ads.googleads.errors import GoogleAdsException
     from google.ads.googleads.v26.errors.types.errors import GoogleAdsFailure
@@ -466,7 +491,7 @@ async def test_an_update_without_a_usable_change_is_refused(google, change):
 
 @pytest.mark.asyncio
 async def test_pausing_an_ad_still_returns_its_resource_name(sent):
-    result = await server._get_tools()["ads"].pause_ad(CUSTOMER, GROUP, ITEM)
+    result = await server.update_ad(CUSTOMER, GROUP, ITEM, status="PAUSED")
     assert result["resource_name"] == result["resource_names"][0]
     assert sent[0][1][0].update.resource_name == f"customers/{CUSTOMER}/adGroupAds/{GROUP}~{ITEM}"
 
@@ -509,12 +534,9 @@ async def test_campaign_dates_use_v26_fields(google):
 
 @pytest.mark.asyncio
 async def test_new_campaign_dates_use_v26_fields(google):
-    tools = server._get_tools()["campaigns"]
-    result = await tools.create_campaign(
-        CUSTOMER, "c", 1.0, "SEARCH", "MANUAL_CPC", start_date="2027-01-02", end_date="2027-02-03"
-    )
+    result = await server.create_search_campaign(**SEARCH, start_date="2027-01-02", end_date="2027-02-03")
     assert result["success"], result
-    campaign = google.sent[-1][1][0].create
+    campaign = google.sent[-1][1][1].campaign_operation.create
     assert campaign.start_date_time == "2027-01-02 00:00:00"
     assert campaign.end_date_time == "2027-02-03 23:59:59"
 
@@ -1086,17 +1108,44 @@ def _named_in(tree):
                 yield parts, False
 
 
-def test_fields_named_in_queries_help_and_row_reads_exist_in_v26():
-    from google_ads_mcp_complete.tools_reporting import RATIOS, WEIGHTED
+@pytest.mark.asyncio
+async def test_fields_named_in_queries_help_and_row_reads_exist_in_v26(google):
+    from google_ads_mcp_complete.tools_reporting import ADDITIVE, RATIOS, WEIGHTED
 
-    unknown, seen = [], 0
+    unknown, resources, seen = [], set(), 0
     for file in sorted(Path(server.__file__).parent.glob("*.py")):
         for parts, query in _named_in(ast.parse(file.read_text())):
+            resources.add(parts[0])
             seen += 1
-            # list_extensions in the older server reads a table Google removed. Renaming can't fix that.
-            if _missing(parts, query) and parts[0] != "extension_feed_item":
+            if _missing(parts, query):
                 unknown.append((file.name, ".".join(parts)))
-    names = {*RATIOS, *WEIGHTED, *WEIGHTED.values(), *(part for pair in RATIOS.values() for part in pair)}
+    names = {*ADDITIVE, *RATIOS, *WEIGHTED, *WEIGHTED.values(), *(part for pair in RATIOS.values() for part in pair)}
     unknown += [name for name in names if _missing(["metrics", name])]
+    # Exercise the dynamically assembled fields too, including the parts needed for totals.
+    report = server._get_tools()["reporting"]
+    result = await report.get_campaign_performance(CUSTOMER, metrics=sorted(names))
+    assert result["success"], result
+    [query] = google.queries
+    selected = _selected(query)
+    assert {f"metrics.{name}" for name in names} <= set(selected)
+    seen += len(names) + len(selected)
     assert seen > 500
+    assert {"campaign", "campaign_budget", "ad_group", "ad_group_ad", "ad_group_criterion", "metrics", "customer"} <= resources
     assert unknown == []
+
+
+@pytest.mark.asyncio
+async def test_list_keywords_asks_only_for_what_google_offers(google):
+    """Google refuses metrics and dates on ad_group_criterion, which the stand-in can't know."""
+    google.rows = [GoogleAdsRow(
+        ad_group_criterion={"criterion_id": 7, "negative": True, "status": "ENABLED",
+                            "keyword": {"text": "jobs", "match_type": "PHRASE"}},
+        ad_group={"id": int(GROUP), "name": "g"}, campaign={"id": int(CAMPAIGN), "name": "c"},
+    )]
+    result = await server.list_keywords(CUSTOMER, GROUP, CAMPAIGN)
+    [query] = google.queries
+    assert "metrics." not in query and "segments." not in query and "status != REMOVED" in query
+    assert f"ad_group.id = {GROUP}" in query and f"campaign.id = {CAMPAIGN}" in query
+    [word] = result["keywords"]
+    assert (word["keyword_id"], word["text"], word["match_type"], word["negative"]) == ("7", "jobs", "PHRASE", True)
+    assert "metrics" not in word and result["count"] == 1

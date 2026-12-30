@@ -1,321 +1,174 @@
-"""Utility functions for Google Ads MCP server."""
+"""Shared input checks and the single path for sending mutations."""
 
-from typing import Union, Optional, Tuple
-from datetime import datetime, date, timedelta
-from decimal import Decimal
 import re
+from functools import wraps
+from typing import Annotated
+
+from google.ads.googleads.errors import GoogleAdsException
+from pydantic import AfterValidator, Field, ValidationError, validate_call
 
 
-def resource_id(resource_name: str) -> str:
-    """Return the object's own ID: "customers/1/adGroupAds/2~3" gives "3"."""
-    return resource_name.split("/")[-1].split("~")[-1]
+def nonblank(text):
+    if not text.strip():
+        raise ValueError("must not be blank")
+    if text.splitlines() != [text] or "\0" in text:
+        raise ValueError("must be one line of text")
+    return text
 
 
-def micros_to_currency(micros: int) -> float:
-    """Convert micros to currency amount.
-    
-    Args:
-        micros: Amount in micros (1,000,000 micros = 1 currency unit)
-        
-    Returns:
-        Currency amount as float
-    """
+ID = Annotated[str, Field(pattern=r"^[0-9]+$")]
+Name = Annotated[str, AfterValidator(nonblank)]
+Micros = Annotated[int, Field(gt=0, le=2**63 - 1)]
+
+
+def micros_to_currency(micros):
     return micros / 1_000_000
 
 
-def currency_to_micros(amount: Union[float, Decimal, str]) -> int:
-    """Convert currency amount to micros.
-    
-    Args:
-        amount: Currency amount
-        
-    Returns:
-        Amount in micros
-    """
-    if isinstance(amount, str):
-        # Remove currency symbols and commas
-        amount = re.sub(r'[^\d.-]', '', amount)
-        amount = float(amount)
-    return int(amount * 1_000_000)
+def resource_id(name):
+    return name.rsplit("/", 1)[-1].rsplit("~", 1)[-1]
 
 
-def format_currency(amount: Union[float, int], currency_code: str = "USD") -> str:
-    """Format currency amount with symbol.
-    
-    Args:
-        amount: Currency amount
-        currency_code: ISO 4217 currency code
-        
-    Returns:
-        Formatted currency string
-    """
-    currency_symbols = {
-        "USD": "$",
-        "EUR": "€",
-        "GBP": "£",
-        "JPY": "¥",
-        "AUD": "A$",
-        "CAD": "C$",
-        "CHF": "CHF",
-        "CNY": "¥",
-        "INR": "₹",
-    }
-    
-    symbol = currency_symbols.get(currency_code, currency_code + " ")
-    
-    # Format with appropriate decimal places
-    if currency_code == "JPY":
-        return f"{symbol}{amount:,.0f}"
-    else:
-        return f"{symbol}{amount:,.2f}"
+def guarded(method):
+    """Handle validation, setup and reads. send() handles everything after dispatch."""
 
-
-def parse_date(date_str: str) -> date:
-    """Parse date string in various formats.
-    
-    Args:
-        date_str: Date string in format YYYY-MM-DD, YYYYMMDD, or MM/DD/YYYY
-        
-    Returns:
-        date object
-    """
-    # Remove any whitespace
-    date_str = date_str.strip()
-    
-    # Try different formats
-    formats = [
-        "%Y-%m-%d",  # 2024-01-15
-        "%Y%m%d",    # 20240115
-        "%m/%d/%Y",  # 01/15/2024
-        "%d/%m/%Y",  # 15/01/2024
-        "%Y/%m/%d",  # 2024/01/15
-    ]
-    
-    for fmt in formats:
+    @wraps(method)
+    async def call(self, *args, **kwargs):
         try:
-            return datetime.strptime(date_str, fmt).date()
-        except ValueError:
-            continue
-            
-    raise ValueError(f"Unable to parse date: {date_str}")
+            return await method(self, *args, **kwargs)
+        except ValueError as exc:
+            if isinstance(exc, ValidationError):
+                first = exc.errors()[0]
+                field = ".".join(map(str, first["loc"]))
+                reason = first["msg"].removeprefix("Value error, ")
+                exc = f"{field} {reason}".strip()
+            return {
+                "success": False,
+                "error_type": "ValidationError",
+                "error": f"{exc}. Nothing was created, nothing changed",
+                "is_retryable": False,
+            }
+        except Exception as exc:
+            return self.error_handler.format_error_response(exc)
+
+    return call
 
 
-def format_date_range(start_date: Union[str, date], end_date: Union[str, date]) -> str:
-    """Format a date range for display.
-    
-    Args:
-        start_date: Start date
-        end_date: End date
-        
-    Returns:
-        Formatted date range string
-    """
-    if isinstance(start_date, str):
-        start_date = parse_date(start_date)
-    if isinstance(end_date, str):
-        end_date = parse_date(end_date)
-        
-    return f"{start_date.strftime('%b %d, %Y')} - {end_date.strftime('%b %d, %Y')}"
+def checked(method):
+    return guarded(validate_call(config={"strict": True})(method))
 
 
-def get_date_range_dates(date_range: str) -> Tuple[date, date]:
-    """Convert a date range string to start and end dates.
-    
-    Args:
-        date_range: Date range like "LAST_30_DAYS", "THIS_MONTH", etc.
-        
-    Returns:
-        Tuple of (start_date, end_date)
-    """
-    today = date.today()
-    
-    if date_range == "TODAY":
-        return today, today
-    elif date_range == "YESTERDAY":
-        yesterday = today - timedelta(days=1)
-        return yesterday, yesterday
-    elif date_range == "LAST_7_DAYS":
-        return today - timedelta(days=6), today
-    elif date_range == "LAST_14_DAYS":
-        return today - timedelta(days=13), today
-    elif date_range == "LAST_30_DAYS":
-        return today - timedelta(days=29), today
-    elif date_range == "LAST_90_DAYS":
-        return today - timedelta(days=89), today
-    elif date_range == "THIS_MONTH":
-        start = today.replace(day=1)
-        return start, today
-    elif date_range == "LAST_MONTH":
-        # First day of last month
-        if today.month == 1:
-            start = date(today.year - 1, 12, 1)
-            end = date(today.year - 1, 12, 31)
-        else:
-            start = date(today.year, today.month - 1, 1)
-            # Last day of last month
-            if today.month == 1:
-                end = date(today.year - 1, 12, 31)
+def _names(response, operations, combined):
+    if not combined:
+        return [item.resource_name for item in response.results]
+    names = []
+    for result in response.mutate_operation_responses:
+        field = result._pb.WhichOneof("response")
+        names.append(getattr(getattr(result, field), "resource_name", "") if field else "")
+    if any(names):
+        sent = [op._pb.WhichOneof("operation").removesuffix("_operation") for op in operations]
+        actual = [r._pb.WhichOneof("response") for r in response.mutate_operation_responses]
+        if actual != [f"{kind}_result" for kind in sent]:
+            raise ValueError(f"{sum(map(bool, names))} new IDs for {len(sent)} items")
+    return names
+
+
+class Tools:
+    def __init__(self, auth_manager, error_handler):
+        self.auth_manager = auth_manager
+        self.error_handler = error_handler
+
+    def send(
+        self,
+        client,
+        customer_id,
+        validate_only,
+        service,
+        method,
+        operations,
+        *,
+        details=None,
+        create_prefix=None,
+        campaign=None,
+    ):
+        """Send once, with partial failure disabled. Verify the whole answer before reporting success."""
+        combined = method == "mutate"
+        kind = "MutateGoogleAds" if combined else method.title().replace("_", "")
+        request = client.get_type(kind + "Request")
+        request.customer_id = customer_id
+        request.validate_only = validate_only
+        target = request.mutate_operations if combined else request.operations
+        target.extend(operations)
+        mutate = getattr(client.get_service(service), method)
+        creating = create_prefix is not None or campaign is not None
+        nothing = "Nothing was created" if creating else "Nothing changed"
+
+        def unclear(problem):
+            if campaign:
+                advice = (
+                    f"The campaign may have been created. Look for {campaign!r} with list_campaigns "
+                    "before trying again, and keep that name so Google refuses a second one"
+                )
             else:
-                next_month_first = date(today.year, today.month, 1)
-                end = next_month_first - timedelta(days=1)
-        return start, end
-    elif date_range == "THIS_YEAR":
-        return date(today.year, 1, 1), today
-    elif date_range == "LAST_YEAR":
-        return date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)
-    elif date_range == "ALL_TIME":
-        # Return a very old date to today
-        return date(2000, 1, 1), today
-    else:
-        # Try to parse custom range like "2024-01-01,2024-12-31"
-        if "," in date_range:
-            start_str, end_str = date_range.split(",", 1)
-            return parse_date(start_str.strip()), parse_date(end_str.strip())
-        else:
-            raise ValueError(f"Unknown date range: {date_range}")
+                advice = "Check the account before trying again"
+            flag = "may_have_been_created" if creating else "may_have_been_applied"
+            return {"success": False, flag: True, "error": f"{problem}. {advice}", "is_retryable": False}
 
+        try:
+            response = mutate(request=request, retry=None)
+        except Exception as exc:
+            answer = self.error_handler.format_error_response(exc, writing=not validate_only)
+            if answer.pop("may_have_been_applied", False):
+                answer.update(
+                    unclear(f"No confirmation from Google ({type(exc).__name__}: {answer['error']})")
+                )
+            elif validate_only:
+                answer.update(
+                    validate_only=True,
+                    error=f"{answer['error']}. {nothing}, and the result of the check is unknown"
+                    if not isinstance(exc, GoogleAdsException)
+                    else f"{answer['error']}. {nothing}",
+                )
+            elif campaign:
+                answer.pop("error")
+            return answer
 
-def format_percentage(value: float, decimals: int = 2) -> str:
-    """Format a decimal value as percentage.
-    
-    Args:
-        value: Decimal value (0.15 = 15%)
-        decimals: Number of decimal places
-        
-    Returns:
-        Formatted percentage string
-    """
-    return f"{value * 100:.{decimals}f}%"
+        try:
+            if response.partial_failure_error.code:
+                return unclear("Google reported a partial failure")
+            names = _names(response, operations, combined)
+            if validate_only:
+                if any(names):
+                    return unclear("Google returned IDs for a validate_only request")
+                return {
+                    "success": True,
+                    "validate_only": True,
+                    "message": f"Google validated the request. {nothing}.",
+                }
+            if len(names) != len(operations) or not all(names):
+                return unclear(f"Google returned {sum(map(bool, names))} new IDs for {len(operations)} items")
+            if create_prefix is not None:
+                if len(set(names)) != len(names) or not all(
+                    re.fullmatch(re.escape(create_prefix) + "[0-9]+", name) for name in names
+                ):
+                    return unclear("Google returned missing, repeated or unexpected IDs")
+            elif not campaign:
+                expected = [
+                    getattr(op, op._pb.WhichOneof("operation")) if combined else op for op in operations
+                ]
+                if names != [op.update.resource_name for op in expected]:
+                    return unclear("Google returned a different target")
+            result = details(names) if creating else details
+            if campaign:
+                return {"success": True, **result}
+            return {"success": True, "resource_name": names[0], "resource_names": names, **result}
+        except Exception as exc:
+            return unclear(f"Google's answer doesn't match the request ({exc})")
 
-
-def sanitize_customer_id(customer_id: str) -> str:
-    """Sanitize customer ID by removing hyphens.
-    
-    Args:
-        customer_id: Customer ID with or without hyphens
-        
-    Returns:
-        Customer ID without hyphens
-    """
-    return customer_id.replace("-", "")
-
-
-def format_customer_id(customer_id: Union[str, int]) -> str:
-    """Format customer ID with hyphens for display.
-    
-    Args:
-        customer_id: Customer ID without hyphens
-        
-    Returns:
-        Customer ID formatted as XXX-XXX-XXXX
-    """
-    customer_id = str(customer_id)
-    if len(customer_id) == 10 and "-" not in customer_id:
-        return f"{customer_id[:3]}-{customer_id[3:6]}-{customer_id[6:]}"
-    return customer_id
-
-
-def truncate_text(text: str, max_length: int, suffix: str = "...") -> str:
-    """Truncate text to maximum length.
-    
-    Args:
-        text: Text to truncate
-        max_length: Maximum length
-        suffix: Suffix to add if truncated
-        
-    Returns:
-        Truncated text
-    """
-    if len(text) <= max_length:
-        return text
-    return text[:max_length - len(suffix)] + suffix
-
-
-def validate_url(url: str) -> bool:
-    """Validate if a string is a valid URL.
-    
-    Args:
-        url: URL string to validate
-        
-    Returns:
-        True if valid URL, False otherwise
-    """
-    url_pattern = re.compile(
-        r'^https?://'  # http:// or https://
-        r'(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,6}\.?|'  # domain...
-        r'localhost|'  # localhost...
-        r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})'  # ...or ip
-        r'(?::\d+)?'  # optional port
-        r'(?:/?|[/?]\S+)$', re.IGNORECASE)
-    return url_pattern.match(url) is not None
-
-
-def parse_keyword_match_type(match_type_str: str) -> str:
-    """Parse and validate keyword match type.
-    
-    Args:
-        match_type_str: Match type string
-        
-    Returns:
-        Normalized match type
-    """
-    match_type_map = {
-        "broad": "BROAD",
-        "phrase": "PHRASE",
-        "exact": "EXACT",
-        "broad match modifier": "BROAD_MATCH_MODIFIER",
-        "bmm": "BROAD_MATCH_MODIFIER",
-    }
-    
-    normalized = match_type_str.lower().strip()
-    return match_type_map.get(normalized, "BROAD")
-
-
-def format_resource_name(resource_type: str, customer_id: str, resource_id: str) -> str:
-    """Format a Google Ads resource name.
-    
-    Args:
-        resource_type: Type of resource (campaigns, adGroups, etc.)
-        customer_id: Customer ID
-        resource_id: Resource ID
-        
-    Returns:
-        Formatted resource name
-    """
-    customer_id = sanitize_customer_id(customer_id)
-    return f"customers/{customer_id}/{resource_type}/{resource_id}"
-
-
-def parse_resource_name(resource_name: str) -> dict:
-    """Parse a Google Ads resource name into components.
-    
-    Args:
-        resource_name: Resource name like "customers/1234567890/campaigns/123"
-        
-    Returns:
-        Dict with customer_id, resource_type, and resource_id
-    """
-    parts = resource_name.split("/")
-    if len(parts) >= 4 and parts[0] == "customers":
-        return {
-            "customer_id": parts[1],
-            "resource_type": parts[2],
-            "resource_id": parts[3],
-        }
-    return {}
-
-
-def batch_list(items: list, batch_size: int = 1000) -> list:
-    """Split a list into batches.
-    
-    Args:
-        items: List to batch
-        batch_size: Maximum size of each batch
-        
-    Returns:
-        List of batches
-    """
-    batches = []
-    for i in range(0, len(items), batch_size):
-        batches.append(items[i:i + batch_size])
-    return batches
+    def update(self, client, customer_id, validate_only, kind, method, path, fields, details):
+        op = client.get_type(kind + "Operation")
+        op.update.resource_name = path
+        for key, value in fields.items():
+            setattr(op.update, key, value)
+        op.update_mask.paths.extend(fields)
+        return self.send(client, customer_id, validate_only, kind + "Service", method, [op], details=details)
