@@ -39,7 +39,7 @@ def unique_keywords(words):
 
 class BidKeyword(Keyword):
     match_type: str = "BROAD"
-    cpc_bid_micros: Micros = None
+    cpc_bid_micros: Micros | None = None
 
     @field_validator("match_type")
     @classmethod

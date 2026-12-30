@@ -76,6 +76,21 @@ async def test_transport_error_during_read_or_check(google, problem):
             assert "may_have_been_applied" not in result
 
 
+async def test_one_lasting_refusal_makes_the_whole_request_not_retryable(google):
+    google.rejection = google.read_error = rejection(
+        {"quota_error": "RESOURCE_EXHAUSTED"}, {"request_error": "INVALID_CUSTOMER_ID"})
+    for tool, args in (("list_campaigns", {"customer_id": CUSTOMER}), ("pause_campaign", PARENT)):
+        for result in await both(tool, args):
+            assert result["is_retryable"] is False
+            assert [e["is_retryable"] for e in result["errors"]] == [True, False]
+
+
+async def test_an_unknown_problem_is_not_retryable(google):
+    google.read_error = RuntimeError("surprise")
+    for result in await both("list_campaigns", {"customer_id": CUSTOMER}):
+        assert not result["success"] and result["is_retryable"] is False
+
+
 async def test_unsupported_validation_never_falls_back_to_a_live_change(google):
     google.rejection = rejection({"mutate_error": "RESOURCE_DOES_NOT_SUPPORT_VALIDATE_ONLY"})
     for result in await both("pause_campaign", PARENT | {"validate_only": True}):

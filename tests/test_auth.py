@@ -50,3 +50,18 @@ async def test_config_login_is_separate_from_target(monkeypatch, manager, overri
         assert options["version"] == "v26" and options["use_proto_plus"]
         assert client.targets[-1] == CUSTOMER
     assert len(made) == 2
+
+
+@pytest.mark.parametrize("path", [None, "/made/up/key.json"])
+def test_service_account_is_used_only_when_configured(monkeypatch, path):
+    for key in ("DEVELOPER_TOKEN", "LOGIN_CUSTOMER_ID", "SERVICE_ACCOUNT_PATH", "LINKED_CUSTOMER_ID"):
+        monkeypatch.delenv("GOOGLE_ADS_" + key, raising=False)
+    monkeypatch.setenv("GOOGLE_ADS_DEVELOPER_TOKEN", "x")
+    if path:
+        monkeypatch.setenv("GOOGLE_ADS_SERVICE_ACCOUNT_PATH", path)
+    made = []
+    monkeypatch.setattr(auth, "GoogleAdsClient", lambda **options: made.append(options))
+    monkeypatch.setattr(auth.GoogleAdsAuthManager, "_get_oauth_credentials", lambda self: "oauth")
+    monkeypatch.setattr(auth.GoogleAdsAuthManager, "_get_service_account_credentials", lambda self: "service")
+    auth.GoogleAdsAuthManager().get_client(CUSTOMER)
+    assert [options["credentials"] for options in made] == ["service" if path else "oauth"]

@@ -96,9 +96,21 @@ async def test_bid_and_match_defaults(google):
     await both("add_keywords", ADD)
     for _, [op] in google.sent[:2]:
         assert op.create.cpc_bid_micros == 1_000_000 and op.create.status.name == "ENABLED"
+        assert op.create.campaign == f"customers/{CUSTOMER}/campaigns/{CAMPAIGN}"
+        assert op.create.type_.name == "SEARCH_STANDARD" and op.create.name == "Taxes"
     for _, [first, second] in google.sent[2:]:
+        for op in first, second:
+            assert op.create.ad_group == f"customers/{CUSTOMER}/adGroups/{GROUP}"
+            assert op.create.status.name == "ENABLED"
         assert first.create.keyword.match_type.name == "BROAD"
         assert second.create.cpc_bid_micros == 123
+
+
+async def test_a_null_bid_means_the_ad_group_bid(google):
+    for result in await both("add_keywords", ADD | {"keywords": [{"text": "tax", "cpc_bid_micros": None}]}):
+        assert result["success"], result
+    for _, [op] in google.sent:
+        assert "cpc_bid_micros" not in op.create
 
 
 @pytest.mark.parametrize("tool, args", [(tool, args) for tool, args, *_ in CASES])
@@ -121,6 +133,7 @@ async def test_write_refuses_bad_ids_and_non_boolean_checks_before_sending(googl
         [], [{}], [{"text": " "}], [{"text": "a", "match": "EXACT"}],
         [{"text": "a"}, {"text": "b", "match_type": "EXAKT"}],
         [{"text": "word " * 11}], [{"text": "x" * 81}],
+        [{"text": "tax"}, {"text": " TAX", "match_type": "broad"}],
     )),
     *(("add_keywords", ADD | {"keywords": [{"text": "a", "cpc_bid_micros": value}]})
       for value in (0, -1, True, "2", 2**63)),
